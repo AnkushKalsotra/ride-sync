@@ -82,8 +82,28 @@ Routes use `mapbox/driving` (right for motorbikes). For bicycles set `ROUTE_PROF
 ## Database
 
 - Look inside: `docker compose exec db psql -U ridesync` (in `server/`), then `select * from trips;`
-- Schema: `server/db/init.sql`. It runs only when the database is first created.
-  After changing it, start over with `npm run db:down -- -v && npm run db:up` (deletes all data).
+- Schema: `server/db/init.sql`. Docker runs it when the database is first created, and
+  `npm run db:migrate` (in `server/`) applies it to any database. It is safe to run again.
+  To start over locally: `npm run db:down -- -v && npm run db:up` (deletes all data).
+
+## Put it online (so friends can ride from anywhere)
+
+The phones need a server they can reach from anywhere, not your laptop.
+
+1. **Database on [Neon](https://neon.tech)** (free): create a project and copy its connection
+   string (`postgres://…?sslmode=require`). Then, in `server/`:
+   `DATABASE_URL='<neon url>' npm run db:migrate`. This turns on PostGIS and creates the tables.
+2. **Server on [Railway](https://railway.app)** (about $5/month, always on) or
+   [Render](https://render.com) (the free plan sleeps after 15 min idle, which drops live riders):
+   - New service from the GitHub repo, **root directory `server`**
+   - Build: `npm install` · Start: `npm start` · Health check: `/health`
+   - Variables: `DATABASE_URL` (the Neon URL), `MAPBOX_TOKEN`, `ROUTE_PROFILE=mapbox/driving`.
+     `PORT` is set by the host.
+   - Open `https://<your-service>/health`. It should say `{"ok":true,"mapbox":true}`.
+3. **Point the app at it:** create `app/.env` with
+   `EXPO_PUBLIC_API_URL=https://<your-service>`, then run `./dev.sh --clear --tunnel`.
+   Friends open Expo Go and scan the QR code. They need the Metro tunnel too, so keep your
+   laptop running for now (an EAS build or update removes that later).
 
 ## Week 1 notes
 

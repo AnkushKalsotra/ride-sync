@@ -1,18 +1,20 @@
--- Runs once, when the database volume is first created.
--- To start over: npm run db:down -- -v && npm run db:up  (deletes all data)
+-- The database schema. Safe to run again: everything is IF NOT EXISTS.
+-- Docker runs it when the local volume is first created; for any other
+-- database (e.g. hosted Neon) run: npm run db:migrate
+-- To start over locally: npm run db:down -- -v && npm run db:up  (deletes all data)
 
 CREATE EXTENSION IF NOT EXISTS postgis;
 
 -- A rider. No passwords yet: the phone keeps a random token, and the server
 -- stores only its SHA-256 hash, so a database leak doesn't expose tokens.
-CREATE TABLE users (
+CREATE TABLE IF NOT EXISTS users (
   id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name        text NOT NULL,
   token_hash  text NOT NULL UNIQUE,
   created_at  timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE TABLE trips (
+CREATE TABLE IF NOT EXISTS trips (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   join_code     text NOT NULL UNIQUE,           -- 6 letters/digits, shared with friends
   name          text NOT NULL,
@@ -29,13 +31,16 @@ CREATE TABLE trips (
   status        text NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'active', 'ended')),
   created_at    timestamptz NOT NULL DEFAULT now()
 );
-CREATE INDEX trips_route_geom_idx ON trips USING gist (route_geom);
+-- Added after the first databases were made.
+ALTER TABLE trips ADD COLUMN IF NOT EXISTS steps jsonb NOT NULL DEFAULT '[]';
 
-CREATE TABLE members (
+CREATE INDEX IF NOT EXISTS trips_route_geom_idx ON trips USING gist (route_geom);
+
+CREATE TABLE IF NOT EXISTS members (
   trip_id    uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
   user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   joined_at  timestamptz NOT NULL DEFAULT now(),
   last_seen  timestamptz,                       -- last location update received
   PRIMARY KEY (trip_id, user_id)
 );
-CREATE INDEX members_user_idx ON members (user_id);
+CREATE INDEX IF NOT EXISTS members_user_idx ON members (user_id);
