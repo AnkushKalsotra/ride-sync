@@ -2,7 +2,7 @@
 //
 //   node scripts/generate-bike-models.mjs
 //
-// Output: assets/models/bike-<key>.glb. Our own geometry, so no licence to worry about.
+// Output: scripts/models/bike-<key>.glb (rendered to sprites by render-bike-sprites.mjs). Our own geometry, so no licence to worry about.
 // Coordinates follow glTF: metres, +Y up, the bike's front faces +Z.
 // To use a nicer model later, replace the files (keep the same names) and adjust
 // MODEL_HEADING_OFFSET / BIKE_SCALE in src/components/RiderLayers.tsx if needed.
@@ -11,7 +11,7 @@ import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const OUT_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'assets', 'models');
+const OUT_DIR = join(dirname(fileURLToPath(import.meta.url)), 'models');
 
 // Keep in sync with PALETTE / MY_COLOR in src/components/Bike.tsx.
 export const COLORS = {

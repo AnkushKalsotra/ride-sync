@@ -1,28 +1,32 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Stack, useLocalSearchParams } from 'expo-router';
 import * as Linking from 'expo-linking';
-import { ActivityIndicator, Pressable, ScrollView, Share, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
-import { Camera, CircleLayer, LineLayer, MapView, Models, ShapeSource, StyleImport, SymbolLayer } from '@rnmapbox/maps';
+import { ActivityIndicator, Platform, Pressable, ScrollView, Share, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import MapView, { Marker, Polyline, type LatLng, type Region } from 'react-native-maps';
+import { BikeMarker, type BikeOnMap } from '@/components/BikeMarker';
 import LocationPanel from '@/components/LocationPanel';
-import { formationPositions, RiderBike, RiderLabels, type BikeLabel, type BikeOnMap } from '@/components/RiderLayers';
+import { NavBanner } from '@/components/NavBanner';
 import { useLiveLocation } from '@/hooks/useLiveLocation';
 import { useTripSocket, type RiderPosition } from '@/hooks/useTripSocket';
 import { getTrip, type TripDetails } from '@/lib/api';
-import { groupByDistance, metresBetween, timeAgo } from '@/lib/geo';
-import { lightPresetForNow, MAP_STYLE, MAPBOX_TOKEN, metresPerPixel } from '@/lib/mapbox';
-import { BIKE_MODELS, MY_COLOR, riderColor, riderModelId } from '@/lib/riders';
+import { groupByDistance, metresBetween, offsetMetres, timeAgo } from '@/lib/geo';
+import { formatDistance, navigate, prepareRoute, splitRoute } from '@/lib/navigation';
+import { MY_COLOR, riderColor } from '@/lib/riders';
 import { useSession } from '@/lib/session';
+import { DARK_MAP_STYLE } from '@/lib/mapStyle';
 
-// Map screen: the "/map?id=<trip id>" route, on Mapbox with 3D bikes.
+// Map screen: the "/map?id=<trip id>" route. Works in Expo Go (Apple Maps on
+// iPhone, Google Maps on Android).
 //
-// - Overview: north-up map of the whole route. "Follow me" keeps you centred.
-// - Ride view: 3D camera behind your bike, turning with your direction of travel.
-// - Tap a bike (or a name in the list) for that rider's card; "Follow" keeps them on screen.
-// - Moving the map by hand pauses any following; "Re-centre" resumes it.
+// - Overview: north-up map of the whole route; "Follow me" keeps you centred.
+// - Ride view: navigation style. Dark map, tilted camera behind your bike that
+//   turns with you, next-turn banner, street name, speed / distance left / arrival.
+// - Tap a bike (or a name) for that rider's card; "Follow" keeps them on screen.
+// - Moving the map by hand pauses following; "Re-centre" resumes it.
 
 const STALE_AFTER_MS = 60_000; // no update for a minute: shown as "last seen"
-const RIDE_ZOOM = 17.6;
-const RIDE_PITCH = 62;
+const OFF_ROUTE_M = 60; // further than this from the route line: "Off route"
 
 type Rider = {
   id: string;
@@ -42,18 +46,18 @@ export default function MapScreen() {
   const { id } = useLocalSearchParams<{ id: string }>();
   const { user, token } = useSession();
   const { height: screenH } = useWindowDimensions();
+  const insets = useSafeAreaInsets();
   const [details, setDetails] = useState<TripDetails | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [mode, setMode] = useState<CameraMode>({ kind: 'overview' });
   const [paused, setPaused] = useState(false); // the user moved the map by hand
   const [selectedId, setSelectedId] = useState<string | null>(null);
-  const [zoom, setZoom] = useState(12);
+  const [latDelta, setLatDelta] = useState(0.1); // current zoom
   const [now, setNow] = useState(() => Date.now());
-  const cameraRef = useRef<Camera>(null);
+  const mapRef = useRef<MapView>(null);
   const location = useLiveLocation();
   const me = location.coords;
 
-  // Tick every 5 s so "last seen" and live/stale states stay current.
   useEffect(() => {
     const t = setInterval(() => setNow(Date.now()), 5000);
     return () => clearInterval(t);
@@ -80,17 +84,18 @@ export default function MapScreen() {
         : null,
     [me, location.course],
   );
-  const { riders: others, connected } = useTripSocket({
-    tripId: id,
-    token,
-    myUserId: user?.id,
-    me: myPosition,
-    onMemberJoined: loadTrip,
-  });
+  const { riders: others, connected } = useTripSocket({ tripId: id, token, myUserId: user?.id, me: myPosition, onMemberJoined: loadTrip });
 
   const trip = details?.trip;
+  const prepared = useMemo(() => (trip ? prepareRoute(trip.route.coordinates, trip.steps ?? []) : null), [trip]);
+  const nav = useMemo(() => (trip && prepared && me ? navigate(prepared, trip.steps ?? [], me) : null), [trip, prepared, me]);
+  const routeParts = useMemo(() => {
+    if (!trip || !prepared) return { done: [] as LatLng[], ahead: [] as LatLng[] };
+    if (!nav) return { done: [], ahead: trip.route.coordinates.map(([longitude, latitude]) => ({ latitude, longitude })) };
+    return splitRoute(trip.route.coordinates, prepared, nav.offRouteM > OFF_ROUTE_M ? 0 : nav.alongM);
+  }, [trip, prepared, nav]);
 
-  // Everyone with a known position: us (from GPS) and the others (live from the server).
+  // Everyone with a known position: us (GPS) and the others (live from the server).
   const riders: Rider[] = useMemo(() => {
     const list: Rider[] = others.map((r: RiderPosition) => ({
       id: r.userId,
@@ -119,121 +124,75 @@ export default function MapScreen() {
     return list;
   }, [others, me, user, location.course, myPosition, now]);
 
-  // Riders closer than ~14 px on screen (at least 7 m) ride "together": their
-  // bikes are spread into a formation so all of them stay visible.
-  const centreLat = me?.latitude ?? trip?.source.latitude ?? 0;
-  const togetherM = Math.max(7, 14 * metresPerPixel(zoom, centreLat));
-  const { bikes, labels } = useMemo(() => {
-    const groups = groupByDistance(riders, togetherM);
+  const riding = mode.kind === 'ride';
+  // Which way the camera faces: overview is north-up (rotation off); ride view faces our direction.
+  const cameraHeading = riding ? (location.course ?? 0) : 0;
+  const bikeSize = riding ? 72 : 48;
+
+  // Riders closer than about a bike's width on screen ride "together": spread their
+  // bikes into a formation (staggered pairs behind the leader) so all stay visible.
+  const metresPerPoint = (latDelta * 111_000) / screenH;
+  const { bikes } = useMemo(() => {
+    const groups = groupByDistance(riders, Math.max(6, bikeSize * 0.6 * metresPerPoint));
     const bikes: BikeOnMap[] = [];
-    const labels: BikeLabel[] = [];
     for (const g of groups) {
       const lead = g.items.find((r) => r.isMe) ?? g.items[0];
       const rest = g.items.filter((r) => r !== lead);
       const heading = lead.heading ?? 0;
-      const anchor = { latitude: lead.latitude, longitude: lead.longitude };
-      const spots = g.items.length > 1 ? formationPositions(anchor, heading, g.items.length) : [anchor];
-      [lead, ...rest].forEach((r, i) =>
+      const lateral = bikeSize * 0.42 * metresPerPoint;
+      const back = bikeSize * 0.55 * metresPerPoint;
+      [lead, ...rest].forEach((r, k) => {
+        let spot = { latitude: lead.latitude, longitude: lead.longitude };
+        if (k > 0) {
+          const row = Math.ceil(k / 2);
+          spot = offsetMetres(offsetMetres(spot, heading + 180, row * back), heading + (k % 2 ? -90 : 90), lateral);
+        }
         bikes.push({
           id: r.id,
-          ...spots[i],
-          // in a group, everyone faces the leader's direction so the formation looks tidy
+          ...spot,
           heading: g.items.length > 1 ? heading : (r.heading ?? 0),
-          modelId: riderModelId(r.id, r.isMe),
           color: r.isMe ? MY_COLOR : riderColor(r.id),
+          label: k === 0 ? (g.items.length > 1 ? `${lead.name} +${rest.length}` : r.live || r.isMe ? r.name : `${r.name} · ${timeAgo(r.at, now)}`) : null,
           faded: !r.live,
           isMe: r.isMe,
-        }),
-      );
-      labels.push({
-        key: g.items.map((r) => r.id).sort().join(','),
-        ...anchor,
-        text:
-          g.items.length > 1
-            ? `${lead.name} +${rest.length}`
-            : lead.live || lead.isMe
-              ? lead.name
-              : `${lead.name} · ${timeAgo(lead.at, now)}`,
-        color: lead.isMe ? MY_COLOR : riderColor(lead.id),
-        isMe: lead.isMe,
+        });
       });
     }
-    return { bikes, labels };
-  }, [riders, togetherM, now]);
-
-  const routeShape = useMemo<GeoJSON.Feature<GeoJSON.LineString> | null>(
-    () => (trip ? { type: 'Feature', properties: {}, geometry: trip.route } : null),
-    [trip],
-  );
-  const endpoints = useMemo<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(
-    () =>
-      trip
-        ? {
-            type: 'FeatureCollection',
-            features: [
-              { type: 'Feature', properties: { kind: 'start', name: trip.source.name }, geometry: { type: 'Point', coordinates: trip.route.coordinates[0] } },
-              { type: 'Feature', properties: { kind: 'end', name: trip.destination.name }, geometry: { type: 'Point', coordinates: trip.route.coordinates[trip.route.coordinates.length - 1] } },
-            ],
-          }
-        : null,
-    [trip],
-  );
+    // draw back-to-front so nearer bikes overlap farther ones
+    return { bikes: bikes.sort((a, b) => (a.isMe ? 1 : b.isMe ? -1 : b.latitude - a.latitude)) };
+  }, [riders, metresPerPoint, bikeSize, now]);
 
   // ---- camera ----
 
   const showWholeRoute = useCallback(() => {
     if (!trip) return;
-    const lngs = trip.route.coordinates.map((c) => c[0]);
-    const lats = trip.route.coordinates.map((c) => c[1]);
-    cameraRef.current?.setCamera({
-      bounds: {
-        ne: [Math.max(...lngs), Math.max(...lats)],
-        sw: [Math.min(...lngs), Math.min(...lats)],
-        paddingTop: 90,
-        paddingBottom: Math.round(screenH * 0.38),
-        paddingLeft: 50,
-        paddingRight: 50,
-      },
-      heading: 0,
-      pitch: 0,
-      animationDuration: 900,
-      animationMode: 'easeTo',
-    });
+    mapRef.current?.fitToCoordinates(
+      trip.route.coordinates.map(([longitude, latitude]) => ({ latitude, longitude })),
+      { edgePadding: { top: 80, right: 50, bottom: Math.round(screenH * 0.36), left: 50 }, animated: true },
+    );
   }, [trip, screenH]);
 
-  // Follow whatever the current mode tracks, unless the user has taken over.
   const followed = mode.kind === 'follow-rider' ? riders.find((r) => r.id === mode.id) : riders.find((r) => r.isMe);
   useEffect(() => {
     if (paused || mode.kind === 'overview' || !followed) return;
-    const centre: [number, number] = [followed.longitude, followed.latitude];
+    const center = { latitude: followed.latitude, longitude: followed.longitude };
     if (mode.kind === 'ride') {
-      cameraRef.current?.setCamera({
-        centerCoordinate: centre,
-        heading: followed.heading ?? 0,
-        pitch: RIDE_PITCH,
-        zoomLevel: RIDE_ZOOM,
-        padding: { paddingTop: 0, paddingBottom: Math.round(screenH * 0.42), paddingLeft: 0, paddingRight: 0 },
-        animationDuration: 1000,
-        animationMode: 'easeTo',
-      });
+      mapRef.current?.animateCamera(
+        { center, heading: followed.heading ?? 0, pitch: 60, altitude: 220, zoom: 18.2 },
+        { duration: 900 },
+      );
     } else {
-      cameraRef.current?.setCamera({ centerCoordinate: centre, animationDuration: 800, animationMode: 'easeTo' });
+      mapRef.current?.animateCamera({ center }, { duration: 700 });
     }
-  }, [mode, paused, followed?.latitude, followed?.longitude, followed?.heading, screenH]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [mode, paused, followed?.latitude, followed?.longitude, followed?.heading]); // eslint-disable-line react-hooks/exhaustive-deps
 
   function setCameraMode(next: CameraMode) {
     setPaused(false);
-    setMode(next);
-    if (next.kind === 'overview') showWholeRoute();
-    if (next.kind !== 'ride' && mode.kind === 'ride') {
-      cameraRef.current?.setCamera({
-        pitch: 0,
-        heading: 0,
-        zoomLevel: 15.5,
-        padding: { paddingTop: 0, paddingBottom: 0, paddingLeft: 0, paddingRight: 0 },
-        animationDuration: 700,
-      });
+    if (mode.kind === 'ride' && next.kind !== 'ride') {
+      mapRef.current?.animateCamera({ pitch: 0, heading: 0 }, { duration: 500 });
     }
+    setMode(next);
+    if (next.kind === 'overview') setTimeout(showWholeRoute, mode.kind === 'ride' ? 520 : 0);
   }
 
   async function share() {
@@ -242,15 +201,6 @@ export default function MapScreen() {
     await Share.share({ message: `Join my ride "${trip.name}" on RideSync.\nCode: ${trip.join_code}\n${link}` });
   }
 
-  // ---- render ----
-
-  if (!MAPBOX_TOKEN) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.error}>Map not set up: EXPO_PUBLIC_MAPBOX_TOKEN is missing in app/.env.</Text>
-      </View>
-    );
-  }
   if (error) {
     return (
       <View style={styles.center}>
@@ -258,7 +208,7 @@ export default function MapScreen() {
       </View>
     );
   }
-  if (!details || !trip || !routeShape || !endpoints) {
+  if (!details || !trip) {
     return (
       <View style={styles.center}>
         <ActivityIndicator />
@@ -266,15 +216,20 @@ export default function MapScreen() {
     );
   }
 
-  const riding = mode.kind === 'ride';
   const selected = riders.find((r) => r.id === selectedId) ?? null;
-  const light = riding && lightPresetForNow() === 'day' ? 'dusk' : lightPresetForNow();
+  const offRoute = !!nav && nav.offRouteM > OFF_ROUTE_M;
+  const mySpeedKmh = myPosition?.speed != null ? Math.round(myPosition.speed * 3.6) : null;
+  const etaMin = nav ? Math.round(((nav.remainingM / trip.distance_m) * trip.duration_s) / 60) : null;
+  const arrival = etaMin != null ? new Date(now + etaMin * 60_000) : null;
+  const start = trip.route.coordinates[0];
+  const end = trip.route.coordinates[trip.route.coordinates.length - 1];
 
   return (
     <View style={styles.flex}>
       <Stack.Screen
         options={{
           title: trip.name,
+          headerShown: !riding, // ride view uses the whole screen, like a navigation app
           headerRight: () => (
             <Pressable onPress={share} hitSlop={10}>
               <Text style={styles.headerButton}>Share</Text>
@@ -284,136 +239,131 @@ export default function MapScreen() {
       />
 
       <MapView
+        ref={mapRef}
         style={styles.flex}
-        styleURL={MAP_STYLE}
-        scaleBarEnabled={false}
-        compassEnabled={!riding}
-        logoPosition={{ bottom: 8, left: 8 }}
-        attributionPosition={{ bottom: 8, right: 8 }}
-        onDidFinishLoadingMap={showWholeRoute}
-        onMapIdle={(state) => setZoom(state.properties.zoom)}
-        onCameraChanged={(state) => {
-          // A finger on the map while following: hand control to the user.
-          if (state.gestures.isGestureActive && mode.kind !== 'overview' && !paused) setPaused(true);
-        }}
+        initialRegion={{ latitude: trip.source.latitude, longitude: trip.source.longitude, latitudeDelta: 0.1, longitudeDelta: 0.1 }}
+        onMapReady={showWholeRoute}
+        onRegionChangeComplete={(r: Region) => setLatDelta(r.latitudeDelta)}
+        onPanDrag={() => mode.kind !== 'overview' && !paused && setPaused(true)}
         onPress={() => setSelectedId(null)}
+        rotateEnabled={false} // the app controls rotation: ride view faces your direction
+        pitchEnabled={riding}
+        showsBuildings
+        showsCompass={false}
+        showsPointsOfInterests={!riding}
+        showsTraffic={false}
+        // navigation look in ride view: dark map (iPhone) / dark style (Android)
+        userInterfaceStyle={riding ? 'dark' : 'light'}
+        mapType={Platform.OS === 'ios' && riding ? 'mutedStandard' : 'standard'}
+        customMapStyle={Platform.OS === 'android' && riding ? DARK_MAP_STYLE : undefined}
+        // ride view: put your bike in the lower part of the screen, with the road ahead above
+        mapPadding={riding ? { top: insets.top + 120, right: 0, bottom: Math.round(screenH * 0.3), left: 0 } : { top: 0, right: 0, bottom: 0, left: 0 }}
       >
-        <StyleImport
-          id="basemap"
-          existing
-          config={{
-            lightPreset: light,
-            show3dObjects: true,
-            showPointOfInterestLabels: !riding,
-          }}
-        />
-        <Camera
-          ref={cameraRef}
-          defaultSettings={{ centerCoordinate: [trip.source.longitude, trip.source.latitude], zoomLevel: 12 }}
-        />
-        <Models models={BIKE_MODELS} />
-
-        {/* the route: a soft glow under a bright core line */}
-        <ShapeSource id="route" shape={routeShape}>
-          <LineLayer
-            id="route-glow"
-            style={{ lineColor: '#39c5cf', lineWidth: riding ? 22 : 14, lineOpacity: 0.35, lineBlur: 8, lineCap: 'round', lineJoin: 'round', lineEmissiveStrength: 1 }}
-          />
-          <LineLayer
-            id="route-core"
-            style={{ lineColor: riding ? '#5ee7f2' : '#1f6feb', lineWidth: riding ? 9 : 5, lineCap: 'round', lineJoin: 'round', lineEmissiveStrength: 1 }}
-          />
-        </ShapeSource>
-
-        <ShapeSource id="endpoints" shape={endpoints}>
-          <CircleLayer
-            id="endpoints-dot"
-            style={{
-              circleRadius: 8,
-              circleColor: ['match', ['get', 'kind'], 'start', '#2da44e', '#cf222e'],
-              circleStrokeColor: '#ffffff',
-              circleStrokeWidth: 3,
-              circleEmissiveStrength: 1,
-            }}
-          />
-          <SymbolLayer
-            id="endpoints-name"
-            style={{
-              textField: ['get', 'name'],
-              textSize: 12,
-              textOffset: [0, 1.4],
-              textAnchor: 'top',
-              textColor: '#1f2328',
-              textHaloColor: '#ffffff',
-              textHaloWidth: 1.5,
-              textEmissiveStrength: 1,
-            }}
-          />
-        </ShapeSource>
+        {/* route: already ridden (dim), and ahead (glow + bright core) */}
+        {routeParts.done.length > 1 && <Polyline coordinates={routeParts.done} strokeColor={riding ? 'rgba(140,160,190,0.55)' : 'rgba(31,111,235,0.35)'} strokeWidth={riding ? 8 : 5} />}
+        {routeParts.ahead.length > 1 && (
+          <>
+            <Polyline coordinates={routeParts.ahead} strokeColor="rgba(57,197,207,0.35)" strokeWidth={riding ? 20 : 12} />
+            <Polyline coordinates={routeParts.ahead} strokeColor={riding ? '#5ee7f2' : '#1f6feb'} strokeWidth={riding ? 9 : 5} />
+          </>
+        )}
+        <Marker coordinate={{ latitude: start[1], longitude: start[0] }} title={trip.source.name} pinColor="green" />
+        <Marker coordinate={{ latitude: end[1], longitude: end[0] }} title={trip.destination.name} pinColor="red" />
 
         {bikes.map((b) => (
-          <RiderBike key={b.id} bike={b} onPress={setSelectedId} />
+          <BikeMarker key={b.id} bike={b} cameraHeading={cameraHeading} size={bikeSize} onPress={setSelectedId} />
         ))}
-        <RiderLabels labels={labels} />
       </MapView>
 
-      <View style={styles.controls}>
+      {/* ---- ride view overlays ---- */}
+      {riding && nav && (
+        <View style={[styles.navTop, { top: insets.top + 8 }]} pointerEvents="none">
+          <NavBanner nav={nav} offRoute={offRoute} />
+        </View>
+      )}
+      {riding && !!nav?.currentStreet && !offRoute && (
+        <View style={[styles.streetPill, { bottom: Math.round(screenH * 0.3) - 64 }]} pointerEvents="none">
+          <Text style={styles.streetText} numberOfLines={1}>
+            {nav.currentStreet}
+          </Text>
+        </View>
+      )}
+
+      <View style={[styles.controls, riding && { top: insets.top + (nav?.next || offRoute ? 150 : 12) }]}>
         {paused && mode.kind !== 'overview' && <Chip label="Re-centre" onPress={() => setPaused(false)} active />}
         {riding ? (
-          <Chip label="Exit ride view" onPress={() => setCameraMode({ kind: 'overview' })} />
+          <Chip label="Exit" onPress={() => setCameraMode({ kind: 'overview' })} dark />
         ) : (
           <>
-            <Chip label="Ride view (3D)" onPress={() => setCameraMode({ kind: 'ride' })} disabled={!me} />
+            <Chip label="▶ Ride view" onPress={() => setCameraMode({ kind: 'ride' })} disabled={!me} active />
             <Chip
               label={mode.kind === 'follow-me' ? 'Following you' : 'Follow me'}
               onPress={() => setCameraMode(mode.kind === 'follow-me' ? { kind: 'overview' } : { kind: 'follow-me' })}
-              active={mode.kind === 'follow-me'}
               disabled={!me}
             />
+            <Chip label="Whole route" onPress={() => setCameraMode({ kind: 'overview' })} />
           </>
         )}
-        {!riding && <Chip label="Whole route" onPress={() => setCameraMode({ kind: 'overview' })} />}
       </View>
 
       {!connected && (
-        <View style={styles.banner}>
+        <View style={[styles.banner, riding && { top: undefined, bottom: 150 }]}>
           <Text style={styles.bannerText}>Reconnecting to live locations…</Text>
         </View>
       )}
 
-      <View style={styles.sheet}>
-        {selected ? (
-          <RiderCard
-            rider={selected}
-            me={riders.find((r) => r.isMe) ?? null}
-            isLeader={selected.id === trip.leader_id}
-            now={now}
-            following={mode.kind === 'follow-rider' && mode.id === selected.id}
-            onFollow={() =>
-              setCameraMode(
-                mode.kind === 'follow-rider' && mode.id === selected.id ? { kind: 'overview' } : selected.isMe ? { kind: 'follow-me' } : { kind: 'follow-rider', id: selected.id },
-              )
-            }
-            onClose={() => setSelectedId(null)}
-          />
-        ) : (
-          <>
-            {!riding && (
-              <>
-                <Text style={styles.title} numberOfLines={1}>
-                  {trip.source.name} → {trip.destination.name}
-                </Text>
-                <Text style={styles.sub}>
-                  {(trip.distance_m / 1000).toFixed(1)} km · about {Math.round(trip.duration_s / 60)} min · code{' '}
-                  <Text style={styles.code}>{trip.join_code}</Text>
-                </Text>
-              </>
-            )}
-            <RiderList details={details} riders={riders} myId={user?.id} now={now} onSelect={setSelectedId} />
-            <LocationPanel location={location} />
-          </>
-        )}
-      </View>
+      {riding && !selected ? (
+        <View style={[styles.rideBar, { paddingBottom: insets.bottom + 12 }]}>
+          <View style={styles.speed}>
+            <Text style={styles.speedValue}>{mySpeedKmh ?? '–'}</Text>
+            <Text style={styles.speedUnit}>km/h</Text>
+          </View>
+          <View style={styles.rideInfo}>
+            <Text style={styles.eta}>{arrival ? arrival.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '–'}</Text>
+            <Text style={styles.rideSub}>
+              {nav ? `${formatDistance(nav.remainingM)} · ${etaMin} min` : 'Waiting for GPS…'}
+            </Text>
+          </View>
+          <Pressable style={styles.ridersButton} onPress={() => setCameraMode({ kind: 'overview' })}>
+            <Text style={styles.ridersCount}>{riders.length}</Text>
+            <Text style={styles.ridersLabel}>riders</Text>
+          </Pressable>
+        </View>
+      ) : (
+        <View style={[styles.sheet, { bottom: insets.bottom + 12 }]}>
+          {selected ? (
+            <RiderCard
+              rider={selected}
+              me={riders.find((r) => r.isMe) ?? null}
+              isLeader={selected.id === trip.leader_id}
+              now={now}
+              following={mode.kind === 'follow-rider' && mode.id === selected.id}
+              onFollow={() =>
+                setCameraMode(
+                  mode.kind === 'follow-rider' && mode.id === selected.id
+                    ? { kind: 'overview' }
+                    : selected.isMe
+                      ? { kind: 'follow-me' }
+                      : { kind: 'follow-rider', id: selected.id },
+                )
+              }
+              onClose={() => setSelectedId(null)}
+            />
+          ) : (
+            <>
+              <Text style={styles.title} numberOfLines={1}>
+                {trip.source.name} → {trip.destination.name}
+              </Text>
+              <Text style={styles.sub}>
+                {(trip.distance_m / 1000).toFixed(1)} km · about {Math.round(trip.duration_s / 60)} min · code{' '}
+                <Text style={styles.code}>{trip.join_code}</Text>
+              </Text>
+              <RiderList details={details} riders={riders} myId={user?.id} now={now} onSelect={setSelectedId} />
+              <LocationPanel location={location} />
+            </>
+          )}
+        </View>
+      )}
     </View>
   );
 }
@@ -452,10 +402,12 @@ function RiderCard({
       <View style={styles.cardStats}>
         <Stat label="Status" value={rider.isMe ? 'You' : rider.live ? 'Live' : `Seen ${timeAgo(rider.at, now)}`} />
         <Stat label="Speed" value={speed} />
-        <Stat label="From you" value={distance == null ? '—' : distance < 1000 ? `${Math.round(distance)} m` : `${(distance / 1000).toFixed(1)} km`} />
+        <Stat label="From you" value={distance == null ? '—' : formatDistance(distance)} />
       </View>
       <Pressable style={[styles.followButton, following && styles.followOn]} onPress={onFollow}>
-        <Text style={[styles.followText, following && styles.followTextOn]}>{following ? 'Stop following' : `Follow ${rider.isMe ? 'me' : rider.name}`}</Text>
+        <Text style={[styles.followText, following && styles.followTextOn]}>
+          {following ? 'Stop following' : `Follow ${rider.isMe ? 'me' : rider.name}`}
+        </Text>
       </Pressable>
     </View>
   );
@@ -470,7 +422,6 @@ function Stat({ label, value }: { label: string; value: string }) {
   );
 }
 
-// A chip per member: colour, leader star, name, and live / last seen / not started. Tap to select.
 function RiderList({
   details,
   riders,
@@ -506,36 +457,69 @@ function RiderList({
   );
 }
 
-function Chip({ label, onPress, active, disabled }: { label: string; onPress: () => void; active?: boolean; disabled?: boolean }) {
+function Chip({ label, onPress, active, disabled, dark }: { label: string; onPress: () => void; active?: boolean; disabled?: boolean; dark?: boolean }) {
   return (
-    <Pressable style={[styles.chip, active && styles.chipOn, disabled && styles.chipDisabled]} onPress={onPress} disabled={disabled}>
-      <Text style={[styles.chipText, active && styles.chipTextOn]}>{label}</Text>
+    <Pressable style={[styles.chip, active && styles.chipOn, dark && styles.chipDark, disabled && styles.chipDisabled]} onPress={onPress} disabled={disabled}>
+      <Text style={[styles.chipText, (active || dark) && styles.chipTextOn]}>{label}</Text>
     </Pressable>
   );
 }
 
-const shadow = {
-  shadowColor: '#000',
-  shadowOpacity: 0.15,
-  shadowRadius: 6,
-  shadowOffset: { width: 0, height: 2 },
-  elevation: 4,
-};
+const shadow = { shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 5 };
 
 const styles = StyleSheet.create({
   flex: { flex: 1 },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
   error: { color: '#cf222e', fontSize: 15, textAlign: 'center' },
   headerButton: { color: '#1f6feb', fontSize: 16, fontWeight: '600' },
+  navTop: { position: 'absolute', left: 12, right: 12 },
+  streetPill: {
+    position: 'absolute',
+    alignSelf: 'center',
+    backgroundColor: '#0b5cad',
+    borderRadius: 20,
+    paddingHorizontal: 18,
+    paddingVertical: 8,
+    maxWidth: '80%',
+    borderWidth: 2,
+    borderColor: 'rgba(255,255,255,0.85)',
+    ...shadow,
+  },
+  streetText: { color: '#fff', fontSize: 17, fontWeight: '700' },
   controls: { position: 'absolute', top: 12, right: 12, gap: 8, alignItems: 'flex-end' },
-  chip: { backgroundColor: '#fff', paddingHorizontal: 14, paddingVertical: 8, borderRadius: 20, ...shadow },
+  chip: { backgroundColor: '#fff', paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, ...shadow },
   chipOn: { backgroundColor: '#1f6feb' },
+  chipDark: { backgroundColor: 'rgba(22,27,34,0.85)' },
   chipDisabled: { opacity: 0.5 },
-  chipText: { fontWeight: '600', color: '#1f6feb' },
+  chipText: { fontWeight: '700', color: '#1f6feb' },
   chipTextOn: { color: '#fff' },
   banner: { position: 'absolute', top: 12, left: 12, backgroundColor: '#fff8c5', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, ...shadow },
   bannerText: { fontSize: 13, color: '#7d4e00' },
-  sheet: { position: 'absolute', left: 12, right: 12, bottom: 34, backgroundColor: '#fff', borderRadius: 16, padding: 14, gap: 10, ...shadow },
+  rideBar: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 16,
+    backgroundColor: '#161b22',
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingTop: 14,
+    paddingHorizontal: 20,
+    ...shadow,
+  },
+  speed: { width: 70, height: 70, borderRadius: 35, borderWidth: 3, borderColor: '#5ee7f2', alignItems: 'center', justifyContent: 'center' },
+  speedValue: { color: '#fff', fontSize: 24, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  speedUnit: { color: '#9aa6b2', fontSize: 11, marginTop: -2 },
+  rideInfo: { flex: 1 },
+  eta: { color: '#3fb950', fontSize: 26, fontWeight: '800', fontVariant: ['tabular-nums'] },
+  rideSub: { color: '#c9d1d9', fontSize: 15, fontWeight: '600' },
+  ridersButton: { alignItems: 'center', backgroundColor: '#21262d', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 8 },
+  ridersCount: { color: '#fff', fontSize: 20, fontWeight: '800' },
+  ridersLabel: { color: '#9aa6b2', fontSize: 11 },
+  sheet: { position: 'absolute', left: 12, right: 12, backgroundColor: '#fff', borderRadius: 16, padding: 14, gap: 10, ...shadow },
   title: { fontSize: 17, fontWeight: '700' },
   sub: { fontSize: 14, color: '#555' },
   code: { fontWeight: '700', color: '#1f2328', letterSpacing: 1 },

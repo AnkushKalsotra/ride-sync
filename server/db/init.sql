@@ -22,6 +22,7 @@ CREATE TABLE trips (
   destination   jsonb NOT NULL,                 -- { name, latitude, longitude }
   route         jsonb NOT NULL,                 -- GeoJSON LineString from Mapbox Directions
   route_geom    geography(LineString, 4326) NOT NULL,  -- the same line, for PostGIS queries
+  steps         jsonb NOT NULL DEFAULT '[]',    -- turn-by-turn instructions from Mapbox
   route_version integer NOT NULL DEFAULT 1,
   distance_m    double precision NOT NULL,
   duration_s    double precision NOT NULL,

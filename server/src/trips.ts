@@ -15,7 +15,7 @@ const longitude = z.number().min(-180).max(180);
 const placeSchema = z.object({ name: z.string().trim().min(1).max(200), latitude, longitude });
 
 // Columns sent to the app (route_geom is for PostGIS queries, not the app).
-const TRIP_COLUMNS = `id, join_code, name, creator_id, leader_id, source, destination, route,
+const TRIP_COLUMNS = `id, join_code, name, creator_id, leader_id, source, destination, route, steps,
   route_version, distance_m, duration_s, status, created_at`;
 
 // Join codes avoid look-alike characters (0/O, 1/I/L) so they're easy to read out.
@@ -64,10 +64,10 @@ trips.post('/', async (req, res) => {
       try {
         await client.query('SAVEPOINT code_attempt');
         const { rows } = await client.query(
-          `INSERT INTO trips (join_code, name, creator_id, leader_id, source, destination, route, route_geom, distance_m, duration_s)
-           VALUES ($1, $2, $3, $3, $4, $5, $6::jsonb, ST_GeomFromGeoJSON($6::jsonb::text)::geography, $7, $8)
+          `INSERT INTO trips (join_code, name, creator_id, leader_id, source, destination, route, route_geom, steps, distance_m, duration_s)
+           VALUES ($1, $2, $3, $3, $4, $5, $6::jsonb, ST_GeomFromGeoJSON($6::jsonb::text)::geography, $7::jsonb, $8, $9)
            RETURNING id`,
-          [newJoinCode(), body.name, user.id, body.source, body.destination, route.geometry, route.distance_m, route.duration_s],
+          [newJoinCode(), body.name, user.id, body.source, body.destination, route.geometry, JSON.stringify(route.steps), route.distance_m, route.duration_s],
         );
         tripId = rows[0].id;
       } catch (e) {

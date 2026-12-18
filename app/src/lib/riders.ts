@@ -1,4 +1,7 @@
-// Rider colours, and which 3D bike model each rider gets.
+import type { ImageSourcePropType } from 'react-native';
+import { BIKE_DIRECTIONS, BIKE_SPRITES } from './bikeSprites';
+
+// Rider colours, and which 3D bike sprite each rider gets.
 // Keep in sync with COLORS in scripts/generate-bike-models.mjs.
 
 export const MY_COLOR = '#1f6feb';
@@ -15,21 +18,11 @@ export function riderColor(id: string): string {
   return PALETTE[paletteIndex(id)];
 }
 
-// Model ids, as registered with Mapbox in <Models>.
-export function riderModelId(id: string, isMe: boolean): string {
-  return isMe ? 'bike-me' : `bike-p${paletteIndex(id)}`;
+// The pre-rendered 3D bike for a rider, seen from the camera's direction.
+// relativeHeading: the bike's heading minus the map camera's heading, in degrees.
+export function bikeSprite(id: string, isMe: boolean, relativeHeading: number): ImageSourcePropType {
+  const set = BIKE_SPRITES[isMe ? 'me' : `p${paletteIndex(id)}`];
+  const step = 360 / BIKE_DIRECTIONS;
+  const index = Math.round((((relativeHeading % 360) + 360) % 360) / step) % BIKE_DIRECTIONS;
+  return set[index];
 }
-
-/* eslint-disable @typescript-eslint/no-require-imports -- require() is how React Native bundles asset files */
-export const BIKE_MODELS: Record<string, number> = {
-  'bike-me': require('../../assets/models/bike-me.glb'),
-  'bike-p0': require('../../assets/models/bike-p0.glb'),
-  'bike-p1': require('../../assets/models/bike-p1.glb'),
-  'bike-p2': require('../../assets/models/bike-p2.glb'),
-  'bike-p3': require('../../assets/models/bike-p3.glb'),
-  'bike-p4': require('../../assets/models/bike-p4.glb'),
-  'bike-p5': require('../../assets/models/bike-p5.glb'),
-  'bike-p6': require('../../assets/models/bike-p6.glb'),
-  'bike-p7': require('../../assets/models/bike-p7.glb'),
-};
-/* eslint-enable @typescript-eslint/no-require-imports */

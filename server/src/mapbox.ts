@@ -5,10 +5,21 @@ import { ApiError } from './errors.js';
 
 export type Place = { name: string; address: string; latitude: number; longitude: number };
 export type LngLat = [number, number];
+// One turn instruction along the route (a Mapbox Directions "step").
+export type RouteStep = {
+  location: LngLat; // where the manoeuvre happens
+  type: string; // turn, depart, arrive, roundabout, fork, merge, ...
+  modifier: string | null; // left, slight right, sharp left, straight, uturn, ...
+  instruction: string; // "Turn left onto MG Road"
+  street: string; // name of the road after the manoeuvre ("" if unnamed)
+  distance_m: number; // length of the road from here to the next step
+};
+
 export type Route = {
   geometry: { type: 'LineString'; coordinates: LngLat[] };
   distance_m: number;
   duration_s: number;
+  steps: RouteStep[];
 };
 
 function token(): string {
@@ -64,6 +75,8 @@ export async function getRoute(from: LngLat, to: LngLat): Promise<Route> {
   const url = new URL(`https://api.mapbox.com/directions/v5/${config.routeProfile}/${coords}`);
   url.searchParams.set('geometries', 'geojson');
   url.searchParams.set('overview', 'full');
+  url.searchParams.set('steps', 'true');
+  url.searchParams.set('language', 'en');
   url.searchParams.set('access_token', token());
 
   const { status, body } = await getJson(url);
@@ -74,5 +87,17 @@ export async function getRoute(from: LngLat, to: LngLat): Promise<Route> {
   if (status !== 200 || body?.code !== 'Ok' || !route) {
     throw new ApiError(502, body?.message ?? `Route lookup failed (Mapbox ${status}).`);
   }
-  return { geometry: route.geometry, distance_m: route.distance, duration_s: route.duration };
+  const steps: RouteStep[] = (route.legs ?? []).flatMap((leg: any) =>
+    (leg.steps ?? []).map(
+      (st: any): RouteStep => ({
+        location: st.maneuver?.location ?? [0, 0],
+        type: st.maneuver?.type ?? 'turn',
+        modifier: st.maneuver?.modifier ?? null,
+        instruction: st.maneuver?.instruction ?? '',
+        street: st.name ?? '',
+        distance_m: st.distance ?? 0,
+      }),
+    ),
+  );
+  return { geometry: route.geometry, distance_m: route.distance, duration_s: route.duration, steps };
 }

@@ -38,8 +38,7 @@
           "locationWhenInUsePermission": "RideSync uses your location to show you on the group map."
         }
       ],
-      "expo-secure-store",
-      "@rnmapbox/maps"
+      "expo-secure-store"
     ],
     "scheme": "ridesync",
     "experiments": {

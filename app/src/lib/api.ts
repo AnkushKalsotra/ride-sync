@@ -8,6 +8,16 @@ export type User = { id: string; name: string };
 
 export type Member = { id: string; name: string; joined_at: string; last_seen: string | null };
 
+// One turn instruction (from Mapbox Directions, saved with the trip).
+export type RouteStep = {
+  location: [number, number]; // [longitude, latitude] of the manoeuvre
+  type: string; // depart, turn, fork, roundabout, arrive, ...
+  modifier: string | null; // left, slight right, sharp left, straight, uturn, ...
+  instruction: string;
+  street: string;
+  distance_m: number;
+};
+
 export type Trip = {
   id: string;
   join_code: string;
@@ -17,6 +27,7 @@ export type Trip = {
   source: Place;
   destination: Place;
   route: { type: 'LineString'; coordinates: [number, number][] }; // [longitude, latitude] pairs
+  steps: RouteStep[];
   route_version: number;
   distance_m: number;
   duration_s: number;
