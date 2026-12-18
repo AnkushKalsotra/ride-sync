@@ -54,6 +54,14 @@
       "eas": {
         "projectId": "9f728053-79c1-42a2-899b-fae239a45a1b"
       }
-    }
+    },
+    "runtimeVersion": "exposdk:58.0.0",
+    "updates": {
+      "url": "https://u.expo.dev/9f728053-79c1-42a2-899b-fae239a45a1b"
+    },
+    "platforms": [
+      "ios",
+      "android"
+    ]
   }
 }

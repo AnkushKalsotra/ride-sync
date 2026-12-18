@@ -26,6 +26,7 @@ import { DARK_MAP_STYLE } from '@/lib/mapStyle';
 // - Moving the map by hand pauses following; "Re-centre" resumes it.
 
 const STALE_AFTER_MS = 60_000; // no update for a minute: shown as "last seen"
+const HIDE_AFTER_MS = 10 * 60_000; // gone for 10 minutes: off the map (still in the rider list)
 const OFF_ROUTE_M = 60; // further than this from the route line: "Off route"
 
 type Rider = {
@@ -133,7 +134,9 @@ export default function MapScreen() {
   // bikes into a formation (staggered pairs behind the leader) so all stay visible.
   const metresPerPoint = (latDelta * 111_000) / screenH;
   const { bikes } = useMemo(() => {
-    const groups = groupByDistance(riders, Math.max(6, bikeSize * 0.6 * metresPerPoint));
+    // Riders gone for a while (went home, phone off) leave the map but stay in the rider list.
+    const onMap = riders.filter((r) => r.isMe || now - r.at < HIDE_AFTER_MS);
+    const groups = groupByDistance(onMap, Math.max(6, bikeSize * 0.6 * metresPerPoint));
     const bikes: BikeOnMap[] = [];
     for (const g of groups) {
       const lead = g.items.find((r) => r.isMe) ?? g.items[0];

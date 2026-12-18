@@ -103,7 +103,22 @@ The phones need a server they can reach from anywhere, not your laptop.
 3. **Point the app at it:** create `app/.env` with
    `EXPO_PUBLIC_API_URL=https://<your-service>`, then run `./dev.sh --clear --tunnel`.
    Friends open Expo Go and scan the QR code. They need the Metro tunnel too, so keep your
-   laptop running for now (an EAS build or update removes that later).
+   laptop running (or use EAS Update, below).
+
+## Share the app with friends (EAS Update, no laptop needed)
+
+The app's code is published to Expo's servers, so anyone can open it in **Expo Go**, on Wi-Fi
+or mobile data, without your laptop or a tunnel. Data comes from the online server.
+
+- **Open it:** scan [`ridesync-qr.png`](ridesync-qr.png) with the phone camera (iPhone) or
+  Expo Go (Android), or in Expo Go tap *Enter URL manually* and type
+  `exps://u.expo.dev/9f728053-79c1-42a2-899b-fae239a45a1b?channel-name=main&runtime-version=exposdk:58.0.0`
+- **Publish a new version** (in `app/`): `npm run publish -- "what changed"`.
+  Everyone gets it the next time they open the app (close it fully and reopen).
+- The published app uses `EXPO_PUBLIC_API_URL` from the EAS `production` environment
+  (`npx eas-cli env:list --environment production`), not `app/.env`.
+- It must stay Expo Go compatible: `runtimeVersion` is `exposdk:58.0.0`. After an Expo SDK
+  upgrade, change it to the new SDK version.
 
 ## Week 1 notes
 
