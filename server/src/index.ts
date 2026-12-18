@@ -1,9 +1,14 @@
+import { createServer } from 'node:http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { z } from 'zod';
+import { createUser, currentUser, requireUser } from './auth.js';
 import { config } from './config.js';
 import { pool } from './db.js';
-import { ApiError, getRoute, searchPlaces } from './mapbox.js';
+import { ApiError, parse } from './errors.js';
+import { searchPlaces } from './mapbox.js';
+import { attachRealtime } from './realtime.js';
+import { trips } from './trips.js';
 
 const app = express();
 app.use(cors());
@@ -12,22 +17,9 @@ app.use(express.json({ limit: '100kb' }));
 // Log each request: method, path, status, time taken.
 app.use((req, res, next) => {
   const start = Date.now();
-  res.on('finish', () => console.log(`${req.method} ${req.path} ${res.statusCode} ${Date.now() - start}ms`));
+  res.on('finish', () => console.log(`${req.method} ${req.originalUrl.split("?")[0]} ${res.statusCode} ${Date.now() - start}ms`));
   next();
 });
-
-const latitude = z.number().min(-90).max(90);
-const longitude = z.number().min(-180).max(180);
-const placeSchema = z.object({ name: z.string().trim().min(1).max(200), latitude, longitude });
-
-function parse<T>(schema: z.ZodType<T>, data: unknown): T {
-  const result = schema.safeParse(data);
-  if (!result.success) {
-    const issue = result.error.issues[0];
-    throw new ApiError(400, `Invalid ${issue.path.join('.') || 'request'}: ${issue.message}`);
-  }
-  return result.data;
-}
 
 // Health check: the app (or you, in a browser) can check the server and database are up.
 app.get('/health', async (_req, res) => {
@@ -35,13 +27,24 @@ app.get('/health', async (_req, res) => {
   res.json({ ok: true, mapbox: Boolean(config.mapboxToken) });
 });
 
+// POST /users { name } → { user, token }. The phone stores the token and sends it from then on.
+app.post('/users', async (req, res) => {
+  const { name } = parse(z.object({ name: z.string().trim().min(1).max(40) }), req.body);
+  res.status(201).json(await createUser(name));
+});
+
+// GET /me → the rider the token belongs to (lets the app check its saved token still works).
+app.get('/me', requireUser, (req, res) => {
+  res.json({ user: currentUser(req) });
+});
+
 // GET /places?q=pune&lat=18.5&lng=73.8 → place suggestions, nearest first when lat/lng given.
-app.get('/places', async (req, res) => {
+app.get('/places', requireUser, async (req, res) => {
   const query = parse(
     z.object({
       q: z.string().trim().min(2).max(200),
-      lat: z.coerce.number().pipe(latitude).optional(),
-      lng: z.coerce.number().pipe(longitude).optional(),
+      lat: z.coerce.number().min(-90).max(90).optional(),
+      lng: z.coerce.number().min(-180).max(180).optional(),
     }),
     req.query,
   );
@@ -49,33 +52,7 @@ app.get('/places', async (req, res) => {
   res.json({ places: await searchPlaces(query.q, near) });
 });
 
-// POST /trips { name, source, destination } → looks up the route, saves the trip, returns it.
-app.post('/trips', async (req, res) => {
-  const body = parse(
-    z.object({ name: z.string().trim().min(1).max(100), source: placeSchema, destination: placeSchema }),
-    req.body,
-  );
-  const route = await getRoute(
-    [body.source.longitude, body.source.latitude],
-    [body.destination.longitude, body.destination.latitude],
-  );
-
-  const { rows } = await pool.query(
-    `INSERT INTO trips (name, source, destination, route, distance_m, duration_s)
-     VALUES ($1, $2, $3, $4, $5, $6)
-     RETURNING *`,
-    [body.name, body.source, body.destination, route.geometry, route.distance_m, route.duration_s],
-  );
-  res.status(201).json({ trip: rows[0] });
-});
-
-// GET /trips/:id → one trip, with its route.
-app.get('/trips/:id', async (req, res) => {
-  const { id } = parse(z.object({ id: z.uuid() }), req.params);
-  const { rows } = await pool.query('SELECT * FROM trips WHERE id = $1', [id]);
-  if (rows.length === 0) throw new ApiError(404, 'Trip not found.');
-  res.json({ trip: rows[0] });
-});
+app.use('/trips', trips);
 
 app.use((_req, res) => {
   res.status(404).json({ error: 'Not found.' });
@@ -96,8 +73,12 @@ app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
   res.status(500).json({ error: dbDown ? 'Database is not running (npm run db:up).' : 'Something went wrong on the server.' });
 });
 
+// One HTTP server for both the REST API and Socket.IO.
+const server = createServer(app);
+attachRealtime(server);
+
 // Listen on all network interfaces so a phone on the same Wi-Fi can connect.
-app.listen(config.port, '0.0.0.0', () => {
+server.listen(config.port, '0.0.0.0', () => {
   console.log(`RideSync server on http://localhost:${config.port}`);
   if (!config.mapboxToken) console.log('MAPBOX_TOKEN is not set: place search and routes will return 503.');
 });

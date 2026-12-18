@@ -1,4 +1,5 @@
 import { config } from './config.js';
+import { ApiError } from './errors.js';
 
 // Calls to Mapbox's web APIs. The token lives only on the server.
 
@@ -9,16 +10,6 @@ export type Route = {
   distance_m: number;
   duration_s: number;
 };
-
-// An error whose message is safe to show to the app user, with an HTTP status.
-export class ApiError extends Error {
-  constructor(
-    public status: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
 
 function token(): string {
   if (!config.mapboxToken) {

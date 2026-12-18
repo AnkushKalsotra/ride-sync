@@ -1,19 +1,40 @@
 -- Runs once, when the database volume is first created.
--- To start over: npm run db:down -- -v && npm run db:up
+-- To start over: npm run db:down -- -v && npm run db:up  (deletes all data)
+
+CREATE EXTENSION IF NOT EXISTS postgis;
+
+-- A rider. No passwords yet: the phone keeps a random token, and the server
+-- stores only its SHA-256 hash, so a database leak doesn't expose tokens.
+CREATE TABLE users (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  name        text NOT NULL,
+  token_hash  text NOT NULL UNIQUE,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
 
 CREATE TABLE trips (
   id            uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  join_code     text NOT NULL UNIQUE,           -- 6 letters/digits, shared with friends
   name          text NOT NULL,
-  creator_id    uuid,                      -- set once auth exists (week 1 has no login)
-  leader_id     uuid,                      -- creator by default, once auth exists
-  source        jsonb NOT NULL,            -- { name, latitude, longitude }
-  destination   jsonb NOT NULL,            -- { name, latitude, longitude }
-  route         jsonb NOT NULL,            -- GeoJSON LineString from Mapbox Directions
+  creator_id    uuid NOT NULL REFERENCES users(id),
+  leader_id     uuid NOT NULL REFERENCES users(id),  -- creator by default
+  source        jsonb NOT NULL,                 -- { name, latitude, longitude }
+  destination   jsonb NOT NULL,                 -- { name, latitude, longitude }
+  route         jsonb NOT NULL,                 -- GeoJSON LineString from Mapbox Directions
+  route_geom    geography(LineString, 4326) NOT NULL,  -- the same line, for PostGIS queries
   route_version integer NOT NULL DEFAULT 1,
   distance_m    double precision NOT NULL,
   duration_s    double precision NOT NULL,
   status        text NOT NULL DEFAULT 'planned' CHECK (status IN ('planned', 'active', 'ended')),
   created_at    timestamptz NOT NULL DEFAULT now()
 );
+CREATE INDEX trips_route_geom_idx ON trips USING gist (route_geom);
 
--- members(trip_id, user_id, joined_at, last_seen) arrives in week 2 with join-by-link.
+CREATE TABLE members (
+  trip_id    uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  joined_at  timestamptz NOT NULL DEFAULT now(),
+  last_seen  timestamptz,                       -- last location update received
+  PRIMARY KEY (trip_id, user_id)
+);
+CREATE INDEX members_user_idx ON members (user_id);

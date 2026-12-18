@@ -24,7 +24,7 @@ export default function CreateTrip() {
     setError(null);
     try {
       // The server looks up the route, saves the trip in Postgres, and returns it.
-      const trip = await createTrip({ name: name.trim(), source, destination });
+      const { trip } = await createTrip({ name: name.trim(), source, destination });
       router.push({ pathname: '/map', params: { id: trip.id } });
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not create the trip.');

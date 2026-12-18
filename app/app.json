@@ -7,7 +7,8 @@
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
     "ios": {
-      "supportsTablet": true
+      "supportsTablet": true,
+      "bundleIdentifier": "com.ankushkalsotra.ridesync"
     },
     "android": {
       "adaptiveIcon": {
@@ -16,7 +17,12 @@
         "backgroundImage": "./assets/android-icon-background.png",
         "monochromeImage": "./assets/android-icon-monochrome.png"
       },
-      "predictiveBackGestureEnabled": false
+      "predictiveBackGestureEnabled": false,
+      "package": "com.ankushkalsotra.ridesync",
+      "permissions": [
+        "ACCESS_COARSE_LOCATION",
+        "ACCESS_FINE_LOCATION"
+      ]
     },
     "web": {
       "favicon": "./assets/favicon.png"
@@ -29,7 +35,9 @@
         {
           "locationWhenInUsePermission": "RideSync uses your location to show you on the group map."
         }
-      ]
+      ],
+      "expo-secure-store",
+      "@rnmapbox/maps"
     ],
     "scheme": "ridesync",
     "experiments": {

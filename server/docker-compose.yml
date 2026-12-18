@@ -2,7 +2,7 @@ name: ridesync
 
 services:
   db:
-    image: postgres:17
+    image: postgis/postgis:17-3.5 # Postgres 17 with the PostGIS extension
     environment:
       POSTGRES_USER: ridesync
       POSTGRES_PASSWORD: ridesync
