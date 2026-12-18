@@ -1,14 +1,15 @@
 // A pretend rider for testing with one phone: joins a trip by code and rides
 // along its route, sending live positions like a real phone would.
 //
-//   npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route]
+//   npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route] [break after min] [break for min]
 //   npm run fake-rider -- K7PQ2M "Rahul" 30 0
+//   npm run fake-rider -- K7PQ2M "Priya" 30 0 3 4     (pulls over after 3 min, for 4 min: tests stopped alerts)
 //
 // Ctrl+C to stop (the rider shows as offline on the map).
 
 import { io } from 'socket.io-client';
 
-const [code, name = 'Test rider', kmh = '25', startPct = '0'] = process.argv.slice(2);
+const [code, name = 'Test rider', kmh = '25', startPct = '0', breakAfterMin, breakForMin] = process.argv.slice(2);
 if (!code) {
   console.error('Usage: npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route]');
   process.exit(1);
@@ -66,6 +67,10 @@ async function main() {
   const total = segments.reduce((a, b) => a + b, 0);
   const speed = (Number(kmh) * 1000) / 3600; // m/s
   let travelled = (Math.min(100, Math.max(0, Number(startPct))) / 100) * total;
+  const startedAt = Date.now();
+  const breakFrom = breakAfterMin ? startedAt + Number(breakAfterMin) * 60_000 : Infinity;
+  const breakUntil = breakFrom + Number(breakForMin ?? 0) * 60_000;
+  const onBreak = () => Date.now() >= breakFrom && Date.now() < breakUntil;
 
   // The point `d` metres along the route, and the direction of travel there.
   function pointAt(d: number) {
@@ -88,19 +93,21 @@ async function main() {
       console.log(`Riding at ${kmh} km/h along ${(total / 1000).toFixed(1)} km. Ctrl+C to stop.`);
       clearInterval(timer);
       timer = setInterval(() => {
-        travelled = Math.min(total, travelled + speed * (SEND_EVERY_MS / 1000));
+        const resting = onBreak();
+        if (!resting) travelled = Math.min(total, travelled + speed * (SEND_EVERY_MS / 1000));
         const p = pointAt(travelled);
         const done = travelled >= total;
         socket.emit('location:update', {
           latitude: p.lat,
           longitude: p.lng,
-          speed: done ? 0 : speed,
+          speed: done || resting ? 0 : speed,
           heading: p.heading,
           accuracy: 5,
           at: Date.now(),
         });
         process.stdout.write(`\r${(travelled / 1000).toFixed(2)} / ${(total / 1000).toFixed(1)} km   `);
         if (done) process.stdout.write('(arrived, waiting) ');
+        else if (resting) process.stdout.write('(on a break) ');
       }, SEND_EVERY_MS);
     });
   });

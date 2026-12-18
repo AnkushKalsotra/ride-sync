@@ -1,14 +1,14 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Stack, useLocalSearchParams } from 'expo-router';
 import * as Linking from 'expo-linking';
-import { ActivityIndicator, Platform, Pressable, ScrollView, Share, StyleSheet, Text, useWindowDimensions, View } from 'react-native';
+import { ActivityIndicator, Platform, Pressable, ScrollView, Share, StyleSheet, Text, useWindowDimensions, Vibration, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MapView, { Marker, Polyline, type LatLng, type Region } from 'react-native-maps';
 import { BikeMarker, type BikeOnMap } from '@/components/BikeMarker';
 import LocationPanel from '@/components/LocationPanel';
 import { NavBanner } from '@/components/NavBanner';
 import { useLiveLocation } from '@/hooks/useLiveLocation';
-import { useTripSocket, type RiderPosition } from '@/hooks/useTripSocket';
+import { useTripSocket, type RiderEvent, type RiderPosition } from '@/hooks/useTripSocket';
 import { getTrip, type TripDetails } from '@/lib/api';
 import { groupByDistance, metresBetween, offsetMetres, timeAgo } from '@/lib/geo';
 import { formatDistance, navigate, prepareRoute, splitRoute } from '@/lib/navigation';
@@ -24,6 +24,8 @@ import { DARK_MAP_STYLE } from '@/lib/mapStyle';
 //   turns with you, next-turn banner, street name, speed / distance left / arrival.
 // - Tap a bike (or a name) for that rider's card; "Follow" keeps them on screen.
 // - Moving the map by hand pauses following; "Re-centre" resumes it.
+// - Stopped riders: the server says when someone pulls over for 2+ minutes. The phone
+//   vibrates and shows an alert card (Show / OK), and "riding again" when they move on.
 
 const STALE_AFTER_MS = 60_000; // no update for a minute: shown as "last seen"
 const HIDE_AFTER_MS = 10 * 60_000; // gone for 10 minutes: off the map (still in the rider list)
@@ -39,7 +41,13 @@ type Rider = {
   live: boolean;
   at: number;
   isMe: boolean;
+  stoppedSince: number | null; // stopped for 2+ minutes (from the server)
 };
+
+// "3 min" for how long a rider has been stopped.
+function stoppedFor(r: Rider, now: number): string {
+  return `${Math.max(1, Math.round((now - (r.stoppedSince ?? now)) / 60_000))} min`;
+}
 
 type CameraMode = { kind: 'overview' } | { kind: 'follow-me' } | { kind: 'ride' } | { kind: 'follow-rider'; id: string };
 
@@ -55,6 +63,9 @@ export default function MapScreen() {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [latDelta, setLatDelta] = useState(0.1); // current zoom
   const [now, setNow] = useState(() => Date.now());
+  const [dismissed, setDismissed] = useState<Set<string>>(() => new Set()); // stop alerts closed with OK
+  const [toast, setToast] = useState<string | null>(null); // "Priya is riding again"
+  const [bottomH, setBottomH] = useState(0); // height of the bottom panel, to put the alert above it
   const mapRef = useRef<MapView>(null);
   const location = useLiveLocation();
   const me = location.coords;
@@ -85,7 +96,26 @@ export default function MapScreen() {
         : null,
     [me, location.course],
   );
-  const { riders: others, connected } = useTripSocket({ tripId: id, token, myUserId: user?.id, me: myPosition, onMemberJoined: loadTrip });
+  const onRiderEvent = useCallback((e: RiderEvent) => {
+    if (e.kind === 'stopped') {
+      Vibration.vibrate([0, 400, 200, 400]);
+    } else {
+      setToast(`▶ ${e.name} is riding again`);
+    }
+  }, []);
+  useEffect(() => {
+    if (!toast) return;
+    const t = setTimeout(() => setToast(null), 6000);
+    return () => clearTimeout(t);
+  }, [toast]);
+  const { riders: others, connected } = useTripSocket({
+    tripId: id,
+    token,
+    myUserId: user?.id,
+    me: myPosition,
+    onMemberJoined: loadTrip,
+    onRiderEvent,
+  });
 
   const trip = details?.trip;
   const prepared = useMemo(() => (trip ? prepareRoute(trip.route.coordinates, trip.steps ?? []) : null), [trip]);
@@ -108,6 +138,7 @@ export default function MapScreen() {
       live: r.online && now - r.at < STALE_AFTER_MS,
       at: r.at,
       isMe: false,
+      stoppedSince: r.stoppedSince ?? null,
     }));
     if (me && user) {
       list.unshift({
@@ -120,6 +151,7 @@ export default function MapScreen() {
         live: true,
         at: now,
         isMe: true,
+        stoppedSince: null,
       });
     }
     return list;
@@ -155,7 +187,16 @@ export default function MapScreen() {
           ...spot,
           heading: g.items.length > 1 ? heading : (r.heading ?? 0),
           color: r.isMe ? MY_COLOR : riderColor(r.id),
-          label: k === 0 ? (g.items.length > 1 ? `${lead.name} +${rest.length}` : r.live || r.isMe ? r.name : `${r.name} · ${timeAgo(r.at, now)}`) : null,
+          label:
+            k === 0
+              ? g.items.length > 1
+                ? `${lead.name} +${rest.length}`
+                : r.stoppedSince != null && !r.isMe
+                  ? `${r.name} · ⏸ ${stoppedFor(r, now)}`
+                  : r.live || r.isMe
+                    ? r.name
+                    : `${r.name} · ${timeAgo(r.at, now)}`
+              : null,
           faded: !r.live,
           isMe: r.isMe,
         });
@@ -220,6 +261,20 @@ export default function MapScreen() {
   }
 
   const selected = riders.find((r) => r.id === selectedId) ?? null;
+  const stopped = riders.filter(
+    (r) => !r.isMe && r.stoppedSince != null && now - r.at < HIDE_AFTER_MS && !dismissed.has(`${r.id}:${r.stoppedSince}`),
+  );
+  // Where a rider is compared to us: along the route if we can, else straight-line.
+  const whereIs = (r: Rider): string => {
+    if (prepared && nav && trip) {
+      const theirs = navigate(prepared, trip.steps ?? [], r);
+      if (theirs.offRouteM <= OFF_ROUTE_M && nav.offRouteM <= OFF_ROUTE_M) {
+        const d = theirs.alongM - nav.alongM;
+        return `${formatDistance(Math.abs(d))} ${d < 0 ? 'behind you' : 'ahead'}`;
+      }
+    }
+    return me ? `${formatDistance(metresBetween(me, r))} away` : '';
+  };
   const offRoute = !!nav && nav.offRouteM > OFF_ROUTE_M;
   const mySpeedKmh = myPosition?.speed != null ? Math.round(myPosition.speed * 3.6) : null;
   const etaMin = nav ? Math.round(((nav.remainingM / trip.distance_m) * trip.duration_s) / 60) : null;
@@ -309,6 +364,42 @@ export default function MapScreen() {
         )}
       </View>
 
+      {stopped.length > 0 ? (
+        <View style={[styles.alert, { bottom: bottomH + 8 }]}>
+          <Text style={styles.alertIcon}>⏸</Text>
+          <View style={styles.flex}>
+            <Text style={styles.alertTitle} numberOfLines={1}>
+              {stopped[0].name} has stopped
+            </Text>
+            <Text style={styles.alertSub} numberOfLines={1}>
+              {[stoppedFor(stopped[0], now), whereIs(stopped[0])].filter(Boolean).join(' · ')}
+              {stopped.length > 1 ? `  ·  +${stopped.length - 1} more` : ''}
+            </Text>
+          </View>
+          <Pressable
+            style={styles.alertButton}
+            onPress={() => {
+              setSelectedId(stopped[0].id);
+              setCameraMode({ kind: 'follow-rider', id: stopped[0].id });
+            }}
+          >
+            <Text style={styles.alertButtonText}>Show</Text>
+          </Pressable>
+          <Pressable
+            style={[styles.alertButton, styles.alertButtonQuiet]}
+            onPress={() => setDismissed((d) => new Set(d).add(`${stopped[0].id}:${stopped[0].stoppedSince}`))}
+          >
+            <Text style={styles.alertButtonText}>OK</Text>
+          </Pressable>
+        </View>
+      ) : (
+        toast && (
+          <View style={[styles.toast, { bottom: bottomH + 8 }]} pointerEvents="none">
+            <Text style={styles.toastText}>{toast}</Text>
+          </View>
+        )
+      )}
+
       {!connected && (
         <View style={[styles.banner, riding && { top: undefined, bottom: 150 }]}>
           <Text style={styles.bannerText}>Reconnecting to live locations…</Text>
@@ -316,7 +407,7 @@ export default function MapScreen() {
       )}
 
       {riding && !selected ? (
-        <View style={[styles.rideBar, { paddingBottom: insets.bottom + 12 }]}>
+        <View style={[styles.rideBar, { paddingBottom: insets.bottom + 12 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height)}>
           <View style={styles.speed}>
             <Text style={styles.speedValue}>{mySpeedKmh ?? '–'}</Text>
             <Text style={styles.speedUnit}>km/h</Text>
@@ -333,7 +424,7 @@ export default function MapScreen() {
           </Pressable>
         </View>
       ) : (
-        <View style={[styles.sheet, { bottom: insets.bottom + 12 }]}>
+        <View style={[styles.sheet, { bottom: insets.bottom + 12 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height + insets.bottom + 12)}>
           {selected ? (
             <RiderCard
               rider={selected}
@@ -403,7 +494,10 @@ function RiderCard({
         </Pressable>
       </View>
       <View style={styles.cardStats}>
-        <Stat label="Status" value={rider.isMe ? 'You' : rider.live ? 'Live' : `Seen ${timeAgo(rider.at, now)}`} />
+        <Stat
+          label="Status"
+          value={rider.isMe ? 'You' : rider.stoppedSince != null ? `Stopped ${stoppedFor(rider, now)}` : rider.live ? 'Live' : `Seen ${timeAgo(rider.at, now)}`}
+        />
         <Stat label="Speed" value={speed} />
         <Stat label="From you" value={distance == null ? '—' : formatDistance(distance)} />
       </View>
@@ -444,7 +538,7 @@ function RiderList({
       {details.members.map((m) => {
         const isMe = m.id === myId;
         const r = byId.get(m.id);
-        const status = isMe ? 'you' : !r ? 'not started' : r.live ? 'live' : timeAgo(r.at, now);
+        const status = isMe ? 'you' : !r ? 'not started' : r.stoppedSince != null ? `stopped ${stoppedFor(r, now)}` : r.live ? 'live' : timeAgo(r.at, now);
         return (
           <Pressable key={m.id} style={styles.rider} onPress={() => r && onSelect(m.id)} disabled={!r}>
             <View style={[styles.dot, { backgroundColor: isMe ? MY_COLOR : riderColor(m.id) }]} />
@@ -452,7 +546,7 @@ function RiderList({
               {m.id === details.trip.leader_id ? '⭐ ' : ''}
               {isMe ? 'You' : m.name}
             </Text>
-            <Text style={[styles.riderStatus, status === 'live' && styles.live]}>{status}</Text>
+            <Text style={[styles.riderStatus, status === 'live' && styles.live, status.startsWith('stopped') && styles.stoppedText]}>{status}</Text>
           </Pressable>
         );
       })}
@@ -498,6 +592,35 @@ const styles = StyleSheet.create({
   chipTextOn: { color: '#fff' },
   banner: { position: 'absolute', top: 12, left: 12, backgroundColor: '#fff8c5', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, ...shadow },
   bannerText: { fontSize: 13, color: '#7d4e00' },
+  alert: {
+    position: 'absolute',
+    left: 12,
+    right: 12,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    backgroundColor: '#bc4c00',
+    borderRadius: 16,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+    ...shadow,
+  },
+  alertIcon: { fontSize: 22, color: '#fff' },
+  alertTitle: { color: '#fff', fontSize: 16, fontWeight: '800' },
+  alertSub: { color: 'rgba(255,255,255,0.9)', fontSize: 13, marginTop: 2 },
+  alertButton: { backgroundColor: 'rgba(255,255,255,0.25)', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 12 },
+  alertButtonQuiet: { backgroundColor: 'rgba(0,0,0,0.18)' },
+  alertButtonText: { color: '#fff', fontWeight: '800' },
+  toast: {
+    position: 'absolute',
+    alignSelf: 'center',
+    backgroundColor: '#1a7f37',
+    borderRadius: 20,
+    paddingHorizontal: 16,
+    paddingVertical: 9,
+    ...shadow,
+  },
+  toastText: { color: '#fff', fontWeight: '700' },
   rideBar: {
     position: 'absolute',
     left: 0,
@@ -533,6 +656,7 @@ const styles = StyleSheet.create({
   riderName: { fontSize: 13, fontWeight: '600' },
   riderStatus: { fontSize: 12, color: '#666' },
   live: { color: '#1a7f37', fontWeight: '600' },
+  stoppedText: { color: '#bc4c00', fontWeight: '700' },
   card: { gap: 12 },
   cardHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
   cardName: { flex: 1, fontSize: 18, fontWeight: '700' },

@@ -11,6 +11,10 @@ import { isMember } from './trips.js';
 // few seconds, and the server passes it on to everyone else in the room.
 // Positions are kept in memory only (they change every second); the database
 // gets members.last_seen, at most every 30 s per rider.
+//
+// Stopped riders: the server watches how far each rider has moved. Someone who
+// was riding and then stays within ~25 m for 2 minutes is "stopped": everyone
+// gets rider:stopped (once), and rider:moving when they ride on.
 
 export type RiderPosition = {
   userId: string;
@@ -22,6 +26,7 @@ export type RiderPosition = {
   accuracy: number | null; // metres
   at: number; // ms timestamp of the fix
   online: boolean;
+  stoppedSince: number | null; // ms, when they stopped moving; null while riding
 };
 
 type SocketData = { user: User; tripId: string | null };
@@ -31,6 +36,17 @@ const positions = new Map<string, Map<string, RiderPosition>>(); // tripId → u
 const lastSeenWrite = new Map<string, number>(); // `${tripId}:${userId}` → ms
 const MIN_UPDATE_GAP_MS = 1000; // ignore updates faster than one a second
 const LAST_SEEN_EVERY_MS = 30_000;
+
+const STOP_AFTER_MS = 2 * 60_000; // no real movement for this long: stopped
+const MOVE_RADIUS_M = 25; // GPS wobbles; moving less than this isn't movement
+const ARM_AFTER_M = 300; // only riders who've actually been riding can "stop" (not everyone waiting at the start)
+const ARRIVED_WITHIN_M = 300; // stopping at the destination is arriving, not a problem
+const STOP_CHECK_EVERY_MS = 10_000;
+
+type LatLng = { latitude: number; longitude: number };
+type Motion = { anchor: LatLng; movedAt: number; travelledM: number };
+const motion = new Map<string, Motion>(); // `${tripId}:${userId}` → where they last really moved
+const destinations = new Map<string, LatLng>(); // tripId → destination
 
 let io: Server | null = null;
 const room = (tripId: string) => `trip:${tripId}`;
@@ -51,6 +67,7 @@ export function notifyMemberJoined(tripId: string, user: User) {
 
 export function attachRealtime(httpServer: HttpServer) {
   io = new Server(httpServer, { cors: { origin: '*' } });
+  setInterval(checkForStoppedRiders, STOP_CHECK_EVERY_MS).unref();
 
   // Every connection must carry a valid rider token.
   io.use(async (socket: RideSocket, next) => {
@@ -76,6 +93,10 @@ export function attachRealtime(httpServer: HttpServer) {
       if (socket.data.tripId && socket.data.tripId !== parsed.data) await leaveTrip(socket);
       socket.data.tripId = parsed.data;
       await socket.join(room(parsed.data));
+      if (!destinations.has(parsed.data)) {
+        const { rows } = await pool.query('SELECT destination FROM trips WHERE id = $1', [parsed.data]).catch(() => ({ rows: [] }));
+        if (rows[0]) destinations.set(parsed.data, rows[0].destination);
+      }
 
       const riders = positions.get(parsed.data);
       const mine = riders?.get(user.id);
@@ -109,7 +130,9 @@ export function attachRealtime(httpServer: HttpServer) {
         accuracy: parsed.data.accuracy ?? null,
         at: now, // server time, so phones with wrong clocks don't break "last seen"
         online: true,
+        stoppedSince: previous?.stoppedSince ?? null,
       };
+      trackMotion(tripId, position);
       riders.set(user.id, position);
       socket.to(room(tripId)).emit('rider:location', position);
 
@@ -147,4 +170,54 @@ async function markOfflineIfGone(socket: RideSocket, tripId = socket.data.tripId
   const position = positions.get(tripId)?.get(user.id);
   if (position) position.online = false;
   io.to(room(tripId)).emit('rider:offline', { userId: user.id });
+}
+
+// Has this rider really moved (beyond GPS wobble) since we last saw them move?
+// If they were stopped and now ride on, tell everyone.
+function trackMotion(tripId: string, p: RiderPosition) {
+  const key = `${tripId}:${p.userId}`;
+  const here = { latitude: p.latitude, longitude: p.longitude };
+  const m = motion.get(key);
+  if (!m) {
+    motion.set(key, { anchor: here, movedAt: p.at, travelledM: 0 });
+    return;
+  }
+  const radius = Math.max(MOVE_RADIUS_M, Math.min(p.accuracy ?? 0, 60)); // poor GPS wobbles more
+  const moved = metresBetween(m.anchor, here);
+  if (moved <= radius) return;
+
+  if (p.stoppedSince != null) {
+    io?.to(room(tripId)).emit('rider:moving', { userId: p.userId, name: p.name, stoppedForMs: p.at - p.stoppedSince });
+    p.stoppedSince = null;
+    m.travelledM = 0; // must ride a bit again before the next alert (no flapping at traffic lights)
+  }
+  m.travelledM += moved;
+  m.anchor = here;
+  m.movedAt = p.at;
+}
+
+// Every few seconds: anyone who was riding and hasn't moved for STOP_AFTER_MS is stopped.
+// Checked on a timer (not only on updates) because a still phone may send fewer updates.
+function checkForStoppedRiders() {
+  const now = Date.now();
+  for (const [tripId, riders] of positions) {
+    const destination = destinations.get(tripId);
+    for (const p of riders.values()) {
+      if (!p.online || p.stoppedSince != null) continue;
+      const m = motion.get(`${tripId}:${p.userId}`);
+      if (!m || m.travelledM < ARM_AFTER_M || now - m.movedAt < STOP_AFTER_MS) continue;
+      if (destination && metresBetween(destination, p) < ARRIVED_WITHIN_M) continue;
+      p.stoppedSince = m.movedAt;
+      io?.to(room(tripId)).emit('rider:stopped', p);
+    }
+  }
+}
+
+function metresBetween(a: LatLng, b: LatLng): number {
+  const r = 6371000;
+  const toRad = (d: number) => (d * Math.PI) / 180;
+  const dLat = toRad(b.latitude - a.latitude);
+  const dLng = toRad(b.longitude - a.longitude);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(toRad(a.latitude)) * Math.cos(toRad(b.latitude)) * Math.sin(dLng / 2) ** 2;
+  return 2 * r * Math.asin(Math.sqrt(h));
 }

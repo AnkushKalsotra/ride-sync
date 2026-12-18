@@ -14,7 +14,13 @@ export type RiderPosition = {
   accuracy: number | null;
   at: number; // ms, server time of the last update
   online: boolean;
+  stoppedSince: number | null; // ms: stopped (not moving) since then; null while riding
 };
+
+// Stop alerts from the server: someone pulled over for 2+ minutes, or rode on again.
+export type RiderEvent =
+  | { kind: 'stopped'; userId: string; name: string; since: number }
+  | { kind: 'moving'; userId: string; name: string; stoppedForMs: number };
 
 export type MyPosition = {
   latitude: number;
@@ -32,17 +38,20 @@ export function useTripSocket(opts: {
   myUserId: string | undefined;
   me: MyPosition | null;
   onMemberJoined?: () => void;
+  onRiderEvent?: (event: RiderEvent) => void;
 }) {
-  const { tripId, token, myUserId, me, onMemberJoined } = opts;
+  const { tripId, token, myUserId, me, onMemberJoined, onRiderEvent } = opts;
   const [riders, setRiders] = useState<Map<string, RiderPosition>>(new Map());
   const [connected, setConnected] = useState(false);
   const socketRef = useRef<Socket | null>(null);
   const joinedRef = useRef(false);
   const lastSentRef = useRef(0);
   const onMemberJoinedRef = useRef(onMemberJoined);
+  const onRiderEventRef = useRef(onRiderEvent);
   useEffect(() => {
     onMemberJoinedRef.current = onMemberJoined;
-  }, [onMemberJoined]);
+    onRiderEventRef.current = onRiderEvent;
+  }, [onMemberJoined, onRiderEvent]);
 
   // Connect while the screen is open; Socket.IO reconnects by itself after network drops.
   useEffect(() => {
@@ -84,6 +93,22 @@ export function useTripSocket(opts: {
       }),
     );
     socket.on('member:joined', () => onMemberJoinedRef.current?.());
+    socket.on('rider:stopped', (p: RiderPosition) => {
+      if (p.userId === myUserId) return; // others get told; we know we've stopped
+      upsert(p);
+      onRiderEventRef.current?.({ kind: 'stopped', userId: p.userId, name: p.name, since: p.stoppedSince ?? Date.now() });
+    });
+    socket.on('rider:moving', (e: { userId: string; name: string; stoppedForMs: number }) => {
+      if (e.userId === myUserId) return;
+      setRiders((prev) => {
+        const r = prev.get(e.userId);
+        if (!r) return prev;
+        const next = new Map(prev);
+        next.set(e.userId, { ...r, stoppedSince: null });
+        return next;
+      });
+      onRiderEventRef.current?.({ kind: 'moving', ...e });
+    });
 
     return () => {
       socket.emit('trip:leave');
