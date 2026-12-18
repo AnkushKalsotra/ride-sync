@@ -1,0 +1,22 @@
+name: ridesync
+
+services:
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: ridesync
+      POSTGRES_PASSWORD: ridesync
+      POSTGRES_DB: ridesync
+    ports:
+      - "5433:5432" # 5433 on your machine, because 5432 is already in use
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro # runs once, on first start
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ridesync"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  pgdata:

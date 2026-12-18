@@ -1,0 +1,79 @@
+# RideSync
+
+A group bike-ride app: live locations on a shared route, group voice, and safety alerts.
+
+## Layout
+
+- `app/`: Expo (React Native, TypeScript) mobile app, screens in `app/src/app/`
+- `server/`: Node + Express + TypeScript API, Postgres in Docker
+
+## First-time setup
+
+Needs Node (LTS), Docker, and the Expo Go app on your phone. The phone and computer must be on the same Wi-Fi.
+
+1. Get a Mapbox token: sign up at mapbox.com, open your account page, and copy the default public token (starts with `pk.`).
+2. Put it in `server/.env` (copied from `server/.env.example`, never committed):
+   ```
+   MAPBOX_TOKEN=pk.your-token-here
+   ```
+3. Install packages:
+   ```bash
+   cd server && npm install
+   cd ../app && npm install
+   ```
+
+## Run it
+
+One command, from the project root:
+
+```bash
+./dev.sh            # database + backend + app; Ctrl+C stops backend and app
+./dev.sh --clear    # same, clearing Metro's cache (after installing packages)
+./dev.sh --tunnel   # same, with an Expo tunnel
+./dev.sh stop-db    # stop the database container
+```
+
+Or by hand, in three terminals:
+
+```bash
+# 1. Database (Postgres on port 5433)
+cd server && npm run db:up
+
+# 2. API server (port 3000, restarts when you save)
+cd server && npm run dev
+
+# 3. App
+cd app && npx expo start
+```
+
+Open the project in Expo Go. The app finds the server on the same computer as Metro, port 3000.
+If you use `npx expo start --tunnel`, the phone can't reach the server that way: set
+`EXPO_PUBLIC_API_URL=http://<computer's IP>:3000` in `app/.env` and restart Metro.
+
+Check the server: open http://localhost:3000/health. `"mapbox": false` means the token is missing.
+
+## API
+
+| Method | Path | What it does |
+|---|---|---|
+| GET | `/health` | Server and database are up; whether a Mapbox token is set |
+| GET | `/places?q=pune&lat=18.5&lng=73.8` | Place suggestions (Mapbox Geocoding), nearest first |
+| POST | `/trips` | `{ name, source, destination }`: looks up the route (Mapbox Directions), saves the trip |
+| GET | `/trips/:id` | One trip with its route |
+
+Routes use `mapbox/driving` (right for motorbikes). For bicycles set `ROUTE_PROFILE=mapbox/cycling` in `server/.env`.
+
+## Database
+
+- Look inside: `docker compose exec db psql -U ridesync` (in `server/`), then `select * from trips;`
+- Schema: `server/db/init.sql`. It runs only when the database is first created.
+  After changing it, start over with `npm run db:down -- -v && npm run db:up` (deletes all data).
+
+## Week 1 notes
+
+What was hard this week:
+
+- Expo Go's sign-in: the computer (`npx expo login`) and the phone must use the same Expo account.
+- After installing packages or changing the entry file, restart Metro with `npx expo start --clear`.
+- `<Link asChild>` around a `Pressable` that uses a style function drops the button's styles.
+- 
