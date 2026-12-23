@@ -1,15 +1,16 @@
 // A pretend rider for testing with one phone: joins a trip by code and rides
 // along its route, sending live positions like a real phone would.
 //
-//   npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route] [break after min] [break for min]
+//   npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route] [break after min] [break for min] [repeat]
 //   npm run fake-rider -- K7PQ2M "Rahul" 30 0
 //   npm run fake-rider -- K7PQ2M "Priya" 30 0 3 4     (pulls over after 3 min, for 4 min: tests stopped alerts)
+//   npm run fake-rider -- K7PQ2M "Neha" 30 0 2 3 repeat (rides 2 min, stops 3 min, again and again)
 //
-// Ctrl+C to stop (the rider shows as offline on the map).
+// Ctrl+C to stop. The rider is then deleted from the server, so test riders don't pile up.
 
-import { io } from 'socket.io-client';
+import { io, type Socket } from 'socket.io-client';
 
-const [code, name = 'Test rider', kmh = '25', startPct = '0', breakAfterMin, breakForMin] = process.argv.slice(2);
+const [code, name = 'Test rider', kmh = '25', startPct = '0', breakAfterMin, breakForMin, repeat] = process.argv.slice(2);
 if (!code) {
   console.error('Usage: npm run fake-rider -- <JOIN CODE> [name] [speed km/h] [start % along route]');
   process.exit(1);
@@ -51,11 +52,31 @@ function bearing([lng1, lat1]: number[], [lng2, lat2]: number[]): number {
   return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
 }
 
+let cleanUp: () => Promise<void> = async () => {}; // set once the rider exists
+let stopping = false;
+
+async function stop(exitCode: number) {
+  if (stopping) return; // npm and the terminal can both pass on the same Ctrl+C
+  stopping = true;
+  await cleanUp();
+  process.exit(exitCode);
+}
+
 async function main() {
   const { token, user } = await api<{ token: string; user: { id: string; name: string } }>('/users', {
     method: 'POST',
     body: JSON.stringify({ name }),
   });
+  let socket: Socket | undefined;
+  cleanUp = async () => {
+    socket?.close();
+    try {
+      await api('/me', { method: 'DELETE', token, signal: AbortSignal.timeout(10_000) });
+      console.log(`\nRemoved ${user.name} from the server.`);
+    } catch (e) {
+      console.error(`\nCould not remove ${user.name} from the server:`, e instanceof Error ? e.message : e);
+    }
+  };
   const { trip } = await api<{ trip: { id: string; name: string; route: { coordinates: number[][] } } }>(
     '/trips/join',
     { method: 'POST', token, body: JSON.stringify({ code }) },
@@ -68,9 +89,15 @@ async function main() {
   const speed = (Number(kmh) * 1000) / 3600; // m/s
   let travelled = (Math.min(100, Math.max(0, Number(startPct))) / 100) * total;
   const startedAt = Date.now();
-  const breakFrom = breakAfterMin ? startedAt + Number(breakAfterMin) * 60_000 : Infinity;
-  const breakUntil = breakFrom + Number(breakForMin ?? 0) * 60_000;
-  const onBreak = () => Date.now() >= breakFrom && Date.now() < breakUntil;
+  const rideMs = breakAfterMin ? Number(breakAfterMin) * 60_000 : Infinity;
+  const restMs = Number(breakForMin ?? 0) * 60_000;
+  // Rides for rideMs, rests for restMs: once, or over and over with "repeat".
+  const onBreak = () => {
+    const t = Date.now() - startedAt;
+    if (!(rideMs < Infinity) || restMs <= 0) return false;
+    const inCycle = repeat ? t % (rideMs + restMs) : t;
+    return inCycle >= rideMs && inCycle < rideMs + restMs;
+  };
 
   // The point `d` metres along the route, and the direction of travel there.
   function pointAt(d: number) {
@@ -81,14 +108,15 @@ async function main() {
     return { lng: a[0] + (b[0] - a[0]) * t, lat: a[1] + (b[1] - a[1]) * t, heading: bearing(a, b) };
   }
 
-  const socket = io(BASE, { auth: { token }, transports: ['websocket'] });
+  const live = (socket = io(BASE, { auth: { token }, transports: ['websocket'] }));
   let timer: NodeJS.Timeout | undefined;
 
-  socket.on('connect', () => {
-    socket.emit('trip:join', trip.id, (reply: { ok: boolean; error?: string }) => {
+  live.on('connect', () => {
+    live.emit('trip:join', trip.id, (reply: { ok: boolean; error?: string }) => {
       if (!reply.ok) {
         console.error(reply.error);
-        process.exit(1);
+        void stop(1);
+        return;
       }
       console.log(`Riding at ${kmh} km/h along ${(total / 1000).toFixed(1)} km. Ctrl+C to stop.`);
       clearInterval(timer);
@@ -97,7 +125,7 @@ async function main() {
         if (!resting) travelled = Math.min(total, travelled + speed * (SEND_EVERY_MS / 1000));
         const p = pointAt(travelled);
         const done = travelled >= total;
-        socket.emit('location:update', {
+        live.emit('location:update', {
           latitude: p.lat,
           longitude: p.lng,
           speed: done || resting ? 0 : speed,
@@ -111,16 +139,13 @@ async function main() {
       }, SEND_EVERY_MS);
     });
   });
-  socket.on('connect_error', (e) => console.error('\nSocket error:', e.message));
-
-  process.on('SIGINT', () => {
-    console.log('\nStopping.');
-    socket.close();
-    process.exit(0);
-  });
+  live.on('connect_error', (e) => console.error('\nSocket error:', e.message));
 }
+
+// Ctrl+C, kill, and closing the terminal window.
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP'] as const) process.on(signal, () => void stop(0));
 
 main().catch((e) => {
   console.error(e instanceof Error ? e.message : e);
-  process.exit(1);
+  void stop(1);
 });

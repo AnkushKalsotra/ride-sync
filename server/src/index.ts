@@ -2,12 +2,12 @@ import { createServer } from 'node:http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { z } from 'zod';
-import { createUser, currentUser, requireUser } from './auth.js';
+import { createUser, currentUser, deleteUser, requireUser } from './auth.js';
 import { config } from './config.js';
 import { pool } from './db.js';
 import { ApiError, parse } from './errors.js';
 import { searchPlaces } from './mapbox.js';
-import { attachRealtime } from './realtime.js';
+import { attachRealtime, forgetRider } from './realtime.js';
 import { trips } from './trips.js';
 
 const app = express();
@@ -36,6 +36,14 @@ app.post('/users', async (req, res) => {
 // GET /me → the rider the token belongs to (lets the app check its saved token still works).
 app.get('/me', requireUser, (req, res) => {
   res.json({ user: currentUser(req) });
+});
+
+// DELETE /me → removes the rider and takes them off their trips (test riders clean up with this).
+app.delete('/me', requireUser, async (req, res) => {
+  const { id } = currentUser(req);
+  await deleteUser(id);
+  await forgetRider(id);
+  res.status(204).end();
 });
 
 // GET /places?q=pune&lat=18.5&lng=73.8 → place suggestions, nearest first when lat/lng given.

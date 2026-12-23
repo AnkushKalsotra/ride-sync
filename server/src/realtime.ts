@@ -65,6 +65,18 @@ export function notifyMemberJoined(tripId: string, user: User) {
   io?.to(room(tripId)).emit('member:joined', { id: user.id, name: user.name });
 }
 
+// Called after a user is deleted: close their connections and drop their live positions.
+export async function forgetRider(userId: string) {
+  for (const s of (await io?.fetchSockets()) ?? []) {
+    if ((s.data as SocketData).user?.id === userId) s.disconnect(true);
+  }
+  for (const [tripId, riders] of positions) {
+    riders.delete(userId);
+    motion.delete(`${tripId}:${userId}`);
+    lastSeenWrite.delete(`${tripId}:${userId}`);
+  }
+}
+
 export function attachRealtime(httpServer: HttpServer) {
   io = new Server(httpServer, { cors: { origin: '*' } });
   setInterval(checkForStoppedRiders, STOP_CHECK_EVERY_MS).unref();

@@ -20,6 +20,18 @@ export async function createUser(name: string): Promise<{ user: User; token: str
   return { user: rows[0], token };
 }
 
+// Deletes the user and their trip memberships. Refused while a trip they created or lead exists.
+export async function deleteUser(id: string) {
+  try {
+    await pool.query('DELETE FROM users WHERE id = $1', [id]);
+  } catch (e) {
+    if ((e as { code?: string }).code === '23503') {
+      throw new ApiError(409, "You created or lead a trip, so your account can't be deleted.");
+    }
+    throw e;
+  }
+}
+
 export async function userFromToken(token: unknown): Promise<User | null> {
   if (typeof token !== 'string' || token.length < 20 || token.length > 200) return null;
   const { rows } = await pool.query<User>('SELECT id, name FROM users WHERE token_hash = $1', [hash(token)]);
