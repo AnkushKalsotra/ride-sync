@@ -44,3 +44,16 @@ CREATE TABLE IF NOT EXISTS members (
   PRIMARY KEY (trip_id, user_id)
 );
 CREATE INDEX IF NOT EXISTS members_user_idx ON members (user_id);
+
+-- Accounts (added later): Google sign-in, and one session per phone.
+ALTER TABLE users ALTER COLUMN token_hash DROP NOT NULL;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS google_sub text UNIQUE;  -- Google's id for the person
+ALTER TABLE users ADD COLUMN IF NOT EXISTS email text;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_url text;
+
+CREATE TABLE IF NOT EXISTS sessions (
+  token_hash text PRIMARY KEY,                  -- sha256 of the phone's token
+  user_id    uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS sessions_user_idx ON sessions (user_id);

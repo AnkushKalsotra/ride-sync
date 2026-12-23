@@ -1,49 +1,53 @@
 import { StyleSheet, Text, View } from 'react-native';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import type { RouteStep } from '@/lib/api';
 import { formatDistance, maneuverAngle, type NavState } from '@/lib/navigation';
+import { C, FONT, SHADOW } from '@/lib/theme';
 
-// Navigation-app style instruction banner: the next turn's arrow, how far
-// away it is, and the road it leads onto. Plus a smaller "Then …" line.
+// The next turn, drawn like the highway sign above the road: arrow, distance,
+// and the road it leads onto. Plus a smaller "Then" line for the turn after it.
 
-export function TurnArrow({ step, size = 44, color = '#fff' }: { step: RouteStep; size?: number; color?: string }) {
+export function TurnArrow({ step, size = 48 }: { step: RouteStep; size?: number }) {
   const angle = maneuverAngle(step);
-  if (angle === 'arrive') return <Text style={{ fontSize: size * 0.8 }}>🏁</Text>;
-  if (angle === 'roundabout') return <Text style={{ fontSize: size, color, fontWeight: '800' }}>⟳</Text>;
-  if (angle === 'uturn') return <Text style={{ fontSize: size, color, fontWeight: '800' }}>↶</Text>;
-  return (
-    <Text style={{ fontSize: size, color, fontWeight: '800', transform: [{ rotate: `${angle}deg` }] }}>↑</Text>
-  );
+  if (angle === 'arrive') return <Ionicons name="flag" size={size * 0.85} color={C.yellow} />;
+  if (angle === 'roundabout') return <Ionicons name="refresh" size={size} color={C.yellow} />;
+  if (angle === 'uturn') return <Ionicons name="return-down-back" size={size} color={C.yellow} />;
+  return <Ionicons name="arrow-up" size={size} color={C.yellow} style={{ transform: [{ rotate: `${angle}deg` }] }} />;
 }
 
 export function NavBanner({ nav, offRoute }: { nav: NavState; offRoute: boolean }) {
   if (offRoute) {
     return (
-      <View style={[styles.banner, styles.warn]}>
-        <Text style={styles.warnIcon}>⚠︎</Text>
-        <View style={styles.flex}>
-          <Text style={styles.big}>Off route</Text>
-          <Text style={styles.small}>{formatDistance(nav.offRouteM)} from the planned road. Head back to the blue line.</Text>
+      <View style={[styles.sign, { backgroundColor: C.stop }]}>
+        <View style={styles.border}>
+          <Ionicons name="warning" size={40} color="#fff" />
+          <View style={styles.flex}>
+            <Text style={styles.big}>Off route</Text>
+            <Text style={styles.road}>{formatDistance(nav.offRouteM)} from the planned road</Text>
+          </View>
         </View>
       </View>
     );
   }
   if (!nav.next) return null;
-  const road = nav.next.street || nav.next.instruction;
+  const arriving = nav.next.type === 'arrive';
   return (
     <View style={styles.wrap}>
-      <View style={styles.banner}>
-        <TurnArrow step={nav.next} />
-        <View style={styles.flex}>
-          <Text style={styles.big}>{nav.next.type === 'arrive' ? 'Arriving' : formatDistance(nav.nextInM ?? 0)}</Text>
-          <Text style={styles.road} numberOfLines={2}>
-            {nav.next.type === 'arrive' ? nav.next.instruction : road}
-          </Text>
+      <View style={styles.sign}>
+        <View style={styles.border}>
+          <TurnArrow step={nav.next} />
+          <View style={styles.flex}>
+            <Text style={styles.big}>{formatDistance(nav.nextInM ?? 0)}</Text>
+            <Text style={styles.road} numberOfLines={2}>
+              {arriving ? nav.next.instruction : nav.next.street || nav.next.instruction}
+            </Text>
+          </View>
         </View>
       </View>
-      {nav.then && nav.next.type !== 'arrive' && (
+      {nav.then && !arriving && (
         <View style={styles.then}>
           <Text style={styles.thenText}>Then</Text>
-          <TurnArrow step={nav.then} size={18} />
+          <TurnArrow step={nav.then} size={20} />
         </View>
       )}
     </View>
@@ -51,36 +55,12 @@ export function NavBanner({ nav, offRoute }: { nav: NavState; offRoute: boolean 
 }
 
 const styles = StyleSheet.create({
-  wrap: { alignItems: 'flex-start', gap: 6 },
+  wrap: { alignItems: 'flex-start', gap: 8 },
   flex: { flex: 1 },
-  banner: {
-    alignSelf: 'stretch',
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 14,
-    backgroundColor: '#0b6e75',
-    borderRadius: 18,
-    paddingHorizontal: 18,
-    paddingVertical: 12,
-    shadowColor: '#000',
-    shadowOpacity: 0.3,
-    shadowRadius: 10,
-    shadowOffset: { width: 0, height: 4 },
-    elevation: 6,
-  },
-  warn: { backgroundColor: '#9a3412' },
-  warnIcon: { fontSize: 34, color: '#fff' },
-  big: { color: '#fff', fontSize: 26, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  road: { color: '#e6fbfc', fontSize: 16, fontWeight: '600' },
-  small: { color: '#ffedd5', fontSize: 14 },
-  then: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    backgroundColor: '#084c51',
-    borderRadius: 12,
-    paddingHorizontal: 12,
-    paddingVertical: 4,
-  },
-  thenText: { color: '#e6fbfc', fontSize: 14, fontWeight: '600' },
+  sign: { alignSelf: 'stretch', backgroundColor: C.sign, borderRadius: 20, padding: 5, ...SHADOW },
+  border: { flexDirection: 'row', alignItems: 'center', gap: 14, borderWidth: 2, borderColor: '#fff', borderRadius: 15, paddingHorizontal: 16, paddingVertical: 10 },
+  big: { color: '#fff', fontFamily: FONT.bold, fontSize: 34, lineHeight: 37, fontVariant: ['tabular-nums'] },
+  road: { color: '#fff', fontFamily: FONT.semi, fontSize: 19, lineHeight: 22 },
+  then: { flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.night, borderRadius: 12, paddingHorizontal: 14, paddingVertical: 6 },
+  thenText: { color: '#fff', fontFamily: FONT.semi, fontSize: 16 },
 });

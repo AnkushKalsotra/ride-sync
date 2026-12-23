@@ -61,7 +61,7 @@ const locationSchema = z.object({
 });
 
 // Called by the HTTP join route so riders already on the map see the newcomer.
-export function notifyMemberJoined(tripId: string, user: User) {
+export function notifyMemberJoined(tripId: string, user: Pick<User, 'id' | 'name'>) {
   io?.to(room(tripId)).emit('member:joined', { id: user.id, name: user.name });
 }
 

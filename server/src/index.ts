@@ -2,11 +2,13 @@ import { createServer } from 'node:http';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import cors from 'cors';
 import { z } from 'zod';
-import { createUser, currentUser, deleteUser, requireUser } from './auth.js';
+import { bearerToken, createUser, currentUser, deleteUser, endSession, renameUser, requireUser } from './auth.js';
 import { config } from './config.js';
 import { pool } from './db.js';
 import { ApiError, parse } from './errors.js';
+import { google } from './google.js';
 import { searchPlaces } from './mapbox.js';
+import { pages } from './pages.js';
 import { attachRealtime, forgetRider } from './realtime.js';
 import { trips } from './trips.js';
 
@@ -27,15 +29,32 @@ app.get('/health', async (_req, res) => {
   res.json({ ok: true, mapbox: Boolean(config.mapboxToken) });
 });
 
+const nameSchema = z.object({ name: z.string().trim().min(1).max(40) });
+
+app.use('/auth/google', google);
+app.use(pages);
+
 // POST /users { name } → { user, token }. The phone stores the token and sends it from then on.
 app.post('/users', async (req, res) => {
-  const { name } = parse(z.object({ name: z.string().trim().min(1).max(40) }), req.body);
+  const { name } = parse(nameSchema, req.body);
   res.status(201).json(await createUser(name));
 });
 
 // GET /me → the rider the token belongs to (lets the app check its saved token still works).
 app.get('/me', requireUser, (req, res) => {
   res.json({ user: currentUser(req) });
+});
+
+// PATCH /me { name } → change the name other riders see.
+app.patch('/me', requireUser, async (req, res) => {
+  const { name } = parse(nameSchema, req.body);
+  res.json({ user: await renameUser(currentUser(req).id, name) });
+});
+
+// DELETE /session → sign out this phone.
+app.delete('/session', requireUser, async (req, res) => {
+  await endSession(bearerToken(req)!);
+  res.status(204).end();
 });
 
 // DELETE /me → removes the rider and takes them off their trips (test riders clean up with this).

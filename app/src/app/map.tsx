@@ -1,20 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Stack, useLocalSearchParams } from 'expo-router';
-import * as Linking from 'expo-linking';
-import { ActivityIndicator, Platform, Pressable, ScrollView, Share, StyleSheet, Text, useWindowDimensions, Vibration, View } from 'react-native';
+import { router, useLocalSearchParams } from 'expo-router';
+import { StatusBar } from 'expo-status-bar';
+import { Linking, Platform, Share, StyleSheet, Text, useWindowDimensions, Vibration, View } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import MapView, { Marker, Polyline, type LatLng, type Region } from 'react-native-maps';
+import Ionicons from '@expo/vector-icons/Ionicons';
 import { BikeMarker, type BikeOnMap } from '@/components/BikeMarker';
-import LocationPanel from '@/components/LocationPanel';
+import { Loading } from '@/components/Loading';
 import { NavBanner } from '@/components/NavBanner';
+import { RideSheet, RiderCard, stoppedFor, type Rider } from '@/components/RideSheet';
+import { Press, RoundButton } from '@/components/ui';
 import { useLiveLocation } from '@/hooks/useLiveLocation';
 import { useTripSocket, type RiderEvent, type RiderPosition } from '@/hooks/useTripSocket';
 import { getTrip, type TripDetails } from '@/lib/api';
+import { formatDuration } from '@/lib/format';
 import { groupByDistance, metresBetween, offsetMetres, timeAgo } from '@/lib/geo';
+import { inviteLink } from '@/lib/links';
+import { DARK_MAP_STYLE } from '@/lib/mapStyle';
 import { formatDistance, navigate, prepareRoute, splitRoute } from '@/lib/navigation';
 import { MY_COLOR, riderColor } from '@/lib/riders';
 import { useSession } from '@/lib/session';
-import { DARK_MAP_STYLE } from '@/lib/mapStyle';
+import { C, FONT, R, SHADOW, T } from '@/lib/theme';
 
 // Map screen: the "/map?id=<trip id>" route. Works in Expo Go (Apple Maps on
 // iPhone, Google Maps on Android).
@@ -30,24 +36,6 @@ import { DARK_MAP_STYLE } from '@/lib/mapStyle';
 const STALE_AFTER_MS = 60_000; // no update for a minute: shown as "last seen"
 const HIDE_AFTER_MS = 10 * 60_000; // gone for 10 minutes: off the map (still in the rider list)
 const OFF_ROUTE_M = 60; // further than this from the route line: "Off route"
-
-type Rider = {
-  id: string;
-  name: string;
-  latitude: number;
-  longitude: number;
-  heading: number | null;
-  speed: number | null; // m/s
-  live: boolean;
-  at: number;
-  isMe: boolean;
-  stoppedSince: number | null; // stopped for 2+ minutes (from the server)
-};
-
-// "3 min" for how long a rider has been stopped.
-function stoppedFor(r: Rider, now: number): string {
-  return `${Math.max(1, Math.round((now - (r.stoppedSince ?? now)) / 60_000))} min`;
-}
 
 type CameraMode = { kind: 'overview' } | { kind: 'follow-me' } | { kind: 'ride' } | { kind: 'follow-rider'; id: string };
 
@@ -77,11 +65,12 @@ export default function MapScreen() {
 
   const loadTrip = useCallback(() => {
     if (!id) return;
+    setError(null);
     getTrip(id)
       .then(setDetails)
       .catch((e) => setError(e instanceof Error ? e.message : 'Could not load the trip.'));
   }, [id]);
-  useEffect(loadTrip, [loadTrip]);
+  useEffect(loadTrip, [loadTrip]); // eslint-disable-line react-hooks/set-state-in-effect -- fetch on open
 
   const myPosition = useMemo(
     () =>
@@ -100,7 +89,7 @@ export default function MapScreen() {
     if (e.kind === 'stopped') {
       Vibration.vibrate([0, 400, 200, 400]);
     } else {
-      setToast(`▶ ${e.name} is riding again`);
+      setToast(`${e.name} is riding again`);
     }
   }, []);
   useEffect(() => {
@@ -192,10 +181,10 @@ export default function MapScreen() {
               ? g.items.length > 1
                 ? `${lead.name} +${rest.length}`
                 : r.stoppedSince != null && !r.isMe
-                  ? `${r.name} · ⏸ ${stoppedFor(r, now)}`
+                  ? `${r.name}, stopped ${stoppedFor(r, now)}`
                   : r.live || r.isMe
                     ? r.name
-                    : `${r.name} · ${timeAgo(r.at, now)}`
+                    : `${r.name}, ${timeAgo(r.at, now)}`
               : null,
           faded: !r.live,
           isMe: r.isMe,
@@ -212,9 +201,9 @@ export default function MapScreen() {
     if (!trip) return;
     mapRef.current?.fitToCoordinates(
       trip.route.coordinates.map(([longitude, latitude]) => ({ latitude, longitude })),
-      { edgePadding: { top: 80, right: 50, bottom: Math.round(screenH * 0.36), left: 50 }, animated: true },
+      { edgePadding: { top: insets.top + 90, right: 50, bottom: Math.max(bottomH, 180) + 40, left: 50 }, animated: true },
     );
-  }, [trip, screenH]);
+  }, [trip, insets.top, bottomH]);
 
   const followed = mode.kind === 'follow-rider' ? riders.find((r) => r.id === mode.id) : riders.find((r) => r.isMe);
   useEffect(() => {
@@ -241,21 +230,21 @@ export default function MapScreen() {
 
   async function share() {
     if (!trip) return;
-    const link = Linking.createURL(`/join/${trip.join_code}`);
-    await Share.share({ message: `Join my ride "${trip.name}" on RideSync.\nCode: ${trip.join_code}\n${link}` });
+    await Share.share({
+      message: `Ride with me to ${trip.destination.name} on RideSync.\nCode: ${trip.join_code}\n${inviteLink(trip.join_code)}`,
+    }).catch(() => {});
   }
 
-  if (error) {
-    return (
-      <View style={styles.center}>
-        <Text style={styles.error}>{error}</Text>
-      </View>
-    );
-  }
+  const goHome = () => (router.canGoBack() ? router.back() : router.replace('/'));
+
+  // A failed refresh shouldn't take away a map that's already showing.
   if (!details || !trip) {
     return (
-      <View style={styles.center}>
-        <ActivityIndicator />
+      <View style={styles.flex}>
+        <Loading text="Opening the ride" error={error} action="Try again" onAction={loadTrip} />
+        <View style={[styles.topBar, { top: insets.top + 8 }]}>
+          <RoundButton icon="chevron-back" label="Back" onPress={goHome} />
+        </View>
       </View>
     );
   }
@@ -270,11 +259,12 @@ export default function MapScreen() {
       const theirs = navigate(prepared, trip.steps ?? [], r);
       if (theirs.offRouteM <= OFF_ROUTE_M && nav.offRouteM <= OFF_ROUTE_M) {
         const d = theirs.alongM - nav.alongM;
-        return `${formatDistance(Math.abs(d))} ${d < 0 ? 'behind you' : 'ahead'}`;
+        return `${formatDistance(Math.abs(d))} ${d < 0 ? 'behind you' : 'ahead of you'}`;
       }
     }
     return me ? `${formatDistance(metresBetween(me, r))} away` : '';
   };
+  const liveCount = riders.filter((r) => r.live).length;
   const offRoute = !!nav && nav.offRouteM > OFF_ROUTE_M;
   const mySpeedKmh = myPosition?.speed != null ? Math.round(myPosition.speed * 3.6) : null;
   const etaMin = nav ? Math.round(((nav.remainingM / trip.distance_m) * trip.duration_s) / 60) : null;
@@ -284,17 +274,7 @@ export default function MapScreen() {
 
   return (
     <View style={styles.flex}>
-      <Stack.Screen
-        options={{
-          title: trip.name,
-          headerShown: !riding, // ride view uses the whole screen, like a navigation app
-          headerRight: () => (
-            <Pressable onPress={share} hitSlop={10}>
-              <Text style={styles.headerButton}>Share</Text>
-            </Pressable>
-          ),
-        }}
-      />
+      <StatusBar style={riding ? 'light' : 'dark'} />
 
       <MapView
         ref={mapRef}
@@ -325,8 +305,8 @@ export default function MapScreen() {
             <Polyline coordinates={routeParts.ahead} strokeColor={riding ? '#5ee7f2' : '#1f6feb'} strokeWidth={riding ? 9 : 5} />
           </>
         )}
-        <Marker coordinate={{ latitude: start[1], longitude: start[0] }} title={trip.source.name} pinColor="green" />
-        <Marker coordinate={{ latitude: end[1], longitude: end[0] }} title={trip.destination.name} pinColor="red" />
+        <Marker coordinate={{ latitude: start[1], longitude: start[0] }} title={trip.source.name} pinColor="#0a7350" />
+        <Marker coordinate={{ latitude: end[1], longitude: end[0] }} title={trip.destination.name} pinColor="#b3261e" />
 
         {bikes.map((b) => (
           <BikeMarker key={b.id} bike={b} cameraHeading={cameraHeading} size={bikeSize} onPress={setSelectedId} />
@@ -340,95 +320,117 @@ export default function MapScreen() {
         </View>
       )}
       {riding && !!nav?.currentStreet && !offRoute && (
-        <View style={[styles.streetPill, { bottom: Math.round(screenH * 0.3) - 64 }]} pointerEvents="none">
+        <View style={[styles.streetPill, { bottom: bottomH + 16 }]} pointerEvents="none">
           <Text style={styles.streetText} numberOfLines={1}>
             {nav.currentStreet}
           </Text>
         </View>
       )}
 
-      <View style={[styles.controls, riding && { top: insets.top + (nav?.next || offRoute ? 150 : 12) }]}>
-        {paused && mode.kind !== 'overview' && <Chip label="Re-centre" onPress={() => setPaused(false)} active />}
+      {/* ---- top bar: back, ride name, share ---- */}
+      {!riding && (
+        <View style={[styles.topBar, { top: insets.top + 8 }]} pointerEvents="box-none">
+          <RoundButton icon="chevron-back" label="Back" onPress={goHome} />
+          <View style={styles.titlePill}>
+            <Text style={styles.titleText} numberOfLines={1}>
+              {trip.name}
+            </Text>
+            <View style={styles.titleStatus}>
+              <View style={[styles.dot, { backgroundColor: connected ? '#23a26d' : C.yellow }]} />
+              <Text style={[T.small, { fontSize: 13, lineHeight: 16 }]}>{connected ? `${liveCount} live` : 'Reconnecting'}</Text>
+            </View>
+          </View>
+          <RoundButton icon="share-outline" label="Invite riders" onPress={share} />
+        </View>
+      )}
+
+      {/* ---- map controls, above the bottom panel ---- */}
+      <View style={[styles.controls, { bottom: bottomH + (stopped.length > 0 || toast ? 108 : 14) }]} pointerEvents="box-none">
+        {paused && mode.kind !== 'overview' && (
+          <Press onPress={() => setPaused(false)} style={styles.recentre}>
+            <Ionicons name="navigate" size={16} color="#fff" />
+            <Text style={styles.recentreText}>Re-centre</Text>
+          </Press>
+        )}
         {riding ? (
-          <Chip label="Exit" onPress={() => setCameraMode({ kind: 'overview' })} dark />
+          <RoundButton icon="close" label="Leave ride view" dark onPress={() => setCameraMode({ kind: 'overview' })} />
         ) : (
           <>
-            <Chip label="▶ Ride view" onPress={() => setCameraMode({ kind: 'ride' })} disabled={!me} active />
-            <Chip
-              label={mode.kind === 'follow-me' ? 'Following you' : 'Follow me'}
-              onPress={() => setCameraMode(mode.kind === 'follow-me' ? { kind: 'overview' } : { kind: 'follow-me' })}
+            <RoundButton icon="map-outline" label="Show the whole route" onPress={() => setCameraMode({ kind: 'overview' })} />
+            <RoundButton
+              icon="locate"
+              label={mode.kind === 'follow-me' ? 'Stop following me' : 'Follow me'}
+              on={mode.kind === 'follow-me'}
               disabled={!me}
+              onPress={() => setCameraMode(mode.kind === 'follow-me' ? { kind: 'overview' } : { kind: 'follow-me' })}
             />
-            <Chip label="Whole route" onPress={() => setCameraMode({ kind: 'overview' })} />
           </>
         )}
       </View>
 
       {stopped.length > 0 ? (
-        <View style={[styles.alert, { bottom: bottomH + 8 }]}>
-          <Text style={styles.alertIcon}>⏸</Text>
+        <View style={[styles.alert, { bottom: bottomH + 10 }]} accessibilityLiveRegion="assertive">
+          <Ionicons name="pause-circle" size={30} color="#fff" />
           <View style={styles.flex}>
             <Text style={styles.alertTitle} numberOfLines={1}>
-              {stopped[0].name} has stopped
+              {stopped[0].name}
             </Text>
-            <Text style={styles.alertSub} numberOfLines={1}>
-              {[stoppedFor(stopped[0], now), whereIs(stopped[0])].filter(Boolean).join(' · ')}
-              {stopped.length > 1 ? `  ·  +${stopped.length - 1} more` : ''}
+            <Text style={styles.alertSub} numberOfLines={2}>
+              {[`Stopped for ${stoppedFor(stopped[0], now)}`, whereIs(stopped[0]), stopped.length > 1 && `${stopped.length - 1} more`].filter(Boolean).join(', ')}
             </Text>
           </View>
-          <Pressable
+          <Press
             style={styles.alertButton}
             onPress={() => {
               setSelectedId(stopped[0].id);
               setCameraMode({ kind: 'follow-rider', id: stopped[0].id });
             }}
           >
-            <Text style={styles.alertButtonText}>Show</Text>
-          </Pressable>
-          <Pressable
+            <Text style={[styles.alertButtonText, { color: C.stop }]}>Show</Text>
+          </Press>
+          <Press
             style={[styles.alertButton, styles.alertButtonQuiet]}
             onPress={() => setDismissed((d) => new Set(d).add(`${stopped[0].id}:${stopped[0].stoppedSince}`))}
           >
             <Text style={styles.alertButtonText}>OK</Text>
-          </Pressable>
+          </Press>
         </View>
       ) : (
         toast && (
-          <View style={[styles.toast, { bottom: bottomH + 8 }]} pointerEvents="none">
+          <View style={[styles.toast, { bottom: bottomH + 14 }]} pointerEvents="none" accessibilityLiveRegion="polite">
+            <Ionicons name="play" size={16} color="#fff" />
             <Text style={styles.toastText}>{toast}</Text>
           </View>
         )
       )}
 
-      {!connected && (
-        <View style={[styles.banner, riding && { top: undefined, bottom: 150 }]}>
-          <Text style={styles.bannerText}>Reconnecting to live locations…</Text>
-        </View>
-      )}
-
       {riding && !selected ? (
-        <View style={[styles.rideBar, { paddingBottom: insets.bottom + 12 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height)}>
+        <View style={[styles.rideBar, { paddingBottom: insets.bottom + 14 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height)}>
           <View style={styles.speed}>
-            <Text style={styles.speedValue}>{mySpeedKmh ?? '–'}</Text>
-            <Text style={styles.speedUnit}>km/h</Text>
+            <Text style={styles.speedValue}>{mySpeedKmh ?? '0'}</Text>
+            <Text style={styles.rideLabel}>km/h</Text>
           </View>
           <View style={styles.rideInfo}>
-            <Text style={styles.eta}>{arrival ? arrival.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : '–'}</Text>
-            <Text style={styles.rideSub}>
-              {nav ? `${formatDistance(nav.remainingM)} · ${etaMin} min` : 'Waiting for GPS…'}
-            </Text>
+            <Text style={styles.eta}>{arrival ? arrival.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : 'Waiting for GPS'}</Text>
+            {nav && etaMin != null && (
+              <Text style={styles.rideSub}>
+                {formatDistance(nav.remainingM)}, {formatDuration(etaMin * 60)}
+              </Text>
+            )}
+            {!connected && <Text style={[styles.rideLabel, { color: C.yellow }]}>Reconnecting to the group</Text>}
           </View>
-          <Pressable style={styles.ridersButton} onPress={() => setCameraMode({ kind: 'overview' })}>
-            <Text style={styles.ridersCount}>{riders.length}</Text>
-            <Text style={styles.ridersLabel}>riders</Text>
-          </Pressable>
+          <Press style={styles.ridersButton} label={`${liveCount} riders live. Show everyone`} onPress={() => setCameraMode({ kind: 'overview' })}>
+            <Ionicons name="people" size={20} color="#fff" />
+            <Text style={styles.ridersCount}>{liveCount}</Text>
+          </Press>
         </View>
       ) : (
-        <View style={[styles.sheet, { bottom: insets.bottom + 12 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height + insets.bottom + 12)}>
+        <View style={[styles.sheet, { paddingBottom: insets.bottom + 14 }]} onLayout={(e) => setBottomH(e.nativeEvent.layout.height)}>
           {selected ? (
             <RiderCard
               rider={selected}
-              me={riders.find((r) => r.isMe) ?? null}
+              avatarUrl={details.members.find((m) => m.id === selected.id)?.avatar_url}
+              where={selected.isMe ? null : whereIs(selected)}
               isLeader={selected.id === trip.leader_id}
               now={now}
               following={mode.kind === 'follow-rider' && mode.id === selected.id}
@@ -444,17 +446,18 @@ export default function MapScreen() {
               onClose={() => setSelectedId(null)}
             />
           ) : (
-            <>
-              <Text style={styles.title} numberOfLines={1}>
-                {trip.source.name} → {trip.destination.name}
-              </Text>
-              <Text style={styles.sub}>
-                {(trip.distance_m / 1000).toFixed(1)} km · about {Math.round(trip.duration_s / 60)} min · code{' '}
-                <Text style={styles.code}>{trip.join_code}</Text>
-              </Text>
-              <RiderList details={details} riders={riders} myId={user?.id} now={now} onSelect={setSelectedId} />
-              <LocationPanel location={location} />
-            </>
+            <RideSheet
+              details={details}
+              riders={riders}
+              myId={user?.id}
+              now={now}
+              location={location}
+              whereIs={whereIs}
+              onSelect={setSelectedId}
+              onShare={share}
+              onStart={() => setCameraMode({ kind: 'ride' })}
+              onOpenSettings={() => Linking.openSettings()}
+            />
           )}
         </View>
       )}
@@ -462,211 +465,35 @@ export default function MapScreen() {
   );
 }
 
-function RiderCard({
-  rider,
-  me,
-  isLeader,
-  now,
-  following,
-  onFollow,
-  onClose,
-}: {
-  rider: Rider;
-  me: Rider | null;
-  isLeader: boolean;
-  now: number;
-  following: boolean;
-  onFollow: () => void;
-  onClose: () => void;
-}) {
-  const distance = me && !rider.isMe ? metresBetween(me, rider) : null;
-  const speed = rider.speed != null && rider.speed >= 0 ? `${(rider.speed * 3.6).toFixed(0)} km/h` : '—';
-  return (
-    <View style={styles.card}>
-      <View style={styles.cardHead}>
-        <View style={[styles.dotLarge, { backgroundColor: rider.isMe ? MY_COLOR : riderColor(rider.id) }]} />
-        <Text style={styles.cardName}>
-          {isLeader ? '⭐ ' : ''}
-          {rider.name}
-        </Text>
-        <Pressable onPress={onClose} hitSlop={10}>
-          <Text style={styles.close}>✕</Text>
-        </Pressable>
-      </View>
-      <View style={styles.cardStats}>
-        <Stat
-          label="Status"
-          value={rider.isMe ? 'You' : rider.stoppedSince != null ? `Stopped ${stoppedFor(rider, now)}` : rider.live ? 'Live' : `Seen ${timeAgo(rider.at, now)}`}
-        />
-        <Stat label="Speed" value={speed} />
-        <Stat label="From you" value={distance == null ? '—' : formatDistance(distance)} />
-      </View>
-      <Pressable style={[styles.followButton, following && styles.followOn]} onPress={onFollow}>
-        <Text style={[styles.followText, following && styles.followTextOn]}>
-          {following ? 'Stop following' : `Follow ${rider.isMe ? 'me' : rider.name}`}
-        </Text>
-      </Pressable>
-    </View>
-  );
-}
-
-function Stat({ label, value }: { label: string; value: string }) {
-  return (
-    <View style={styles.stat}>
-      <Text style={styles.statLabel}>{label}</Text>
-      <Text style={styles.statValue}>{value}</Text>
-    </View>
-  );
-}
-
-function RiderList({
-  details,
-  riders,
-  myId,
-  now,
-  onSelect,
-}: {
-  details: TripDetails;
-  riders: Rider[];
-  myId: string | undefined;
-  now: number;
-  onSelect: (id: string) => void;
-}) {
-  const byId = new Map(riders.map((r) => [r.id, r]));
-  return (
-    <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.riders}>
-      {details.members.map((m) => {
-        const isMe = m.id === myId;
-        const r = byId.get(m.id);
-        const status = isMe ? 'you' : !r ? 'not started' : r.stoppedSince != null ? `stopped ${stoppedFor(r, now)}` : r.live ? 'live' : timeAgo(r.at, now);
-        return (
-          <Pressable key={m.id} style={styles.rider} onPress={() => r && onSelect(m.id)} disabled={!r}>
-            <View style={[styles.dot, { backgroundColor: isMe ? MY_COLOR : riderColor(m.id) }]} />
-            <Text style={styles.riderName}>
-              {m.id === details.trip.leader_id ? '⭐ ' : ''}
-              {isMe ? 'You' : m.name}
-            </Text>
-            <Text style={[styles.riderStatus, status === 'live' && styles.live, status.startsWith('stopped') && styles.stoppedText]}>{status}</Text>
-          </Pressable>
-        );
-      })}
-    </ScrollView>
-  );
-}
-
-function Chip({ label, onPress, active, disabled, dark }: { label: string; onPress: () => void; active?: boolean; disabled?: boolean; dark?: boolean }) {
-  return (
-    <Pressable style={[styles.chip, active && styles.chipOn, dark && styles.chipDark, disabled && styles.chipDisabled]} onPress={onPress} disabled={disabled}>
-      <Text style={[styles.chipText, (active || dark) && styles.chipTextOn]}>{label}</Text>
-    </Pressable>
-  );
-}
-
-const shadow = { shadowColor: '#000', shadowOpacity: 0.18, shadowRadius: 8, shadowOffset: { width: 0, height: 3 }, elevation: 5 };
-
 const styles = StyleSheet.create({
   flex: { flex: 1 },
-  center: { flex: 1, alignItems: 'center', justifyContent: 'center', padding: 24 },
-  error: { color: '#cf222e', fontSize: 15, textAlign: 'center' },
-  headerButton: { color: '#1f6feb', fontSize: 16, fontWeight: '600' },
   navTop: { position: 'absolute', left: 12, right: 12 },
-  streetPill: {
-    position: 'absolute',
-    alignSelf: 'center',
-    backgroundColor: '#0b5cad',
-    borderRadius: 20,
-    paddingHorizontal: 18,
-    paddingVertical: 8,
-    maxWidth: '80%',
-    borderWidth: 2,
-    borderColor: 'rgba(255,255,255,0.85)',
-    ...shadow,
-  },
-  streetText: { color: '#fff', fontSize: 17, fontWeight: '700' },
-  controls: { position: 'absolute', top: 12, right: 12, gap: 8, alignItems: 'flex-end' },
-  chip: { backgroundColor: '#fff', paddingHorizontal: 14, paddingVertical: 9, borderRadius: 20, ...shadow },
-  chipOn: { backgroundColor: '#1f6feb' },
-  chipDark: { backgroundColor: 'rgba(22,27,34,0.85)' },
-  chipDisabled: { opacity: 0.5 },
-  chipText: { fontWeight: '700', color: '#1f6feb' },
-  chipTextOn: { color: '#fff' },
-  banner: { position: 'absolute', top: 12, left: 12, backgroundColor: '#fff8c5', paddingHorizontal: 12, paddingVertical: 6, borderRadius: 12, ...shadow },
-  bannerText: { fontSize: 13, color: '#7d4e00' },
-  alert: {
-    position: 'absolute',
-    left: 12,
-    right: 12,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    backgroundColor: '#bc4c00',
-    borderRadius: 16,
-    paddingVertical: 12,
-    paddingHorizontal: 14,
-    ...shadow,
-  },
-  alertIcon: { fontSize: 22, color: '#fff' },
-  alertTitle: { color: '#fff', fontSize: 16, fontWeight: '800' },
-  alertSub: { color: 'rgba(255,255,255,0.9)', fontSize: 13, marginTop: 2 },
-  alertButton: { backgroundColor: 'rgba(255,255,255,0.25)', paddingHorizontal: 12, paddingVertical: 8, borderRadius: 12 },
-  alertButtonQuiet: { backgroundColor: 'rgba(0,0,0,0.18)' },
-  alertButtonText: { color: '#fff', fontWeight: '800' },
-  toast: {
-    position: 'absolute',
-    alignSelf: 'center',
-    backgroundColor: '#1a7f37',
-    borderRadius: 20,
-    paddingHorizontal: 16,
-    paddingVertical: 9,
-    ...shadow,
-  },
-  toastText: { color: '#fff', fontWeight: '700' },
-  rideBar: {
-    position: 'absolute',
-    left: 0,
-    right: 0,
-    bottom: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 16,
-    backgroundColor: '#161b22',
-    borderTopLeftRadius: 22,
-    borderTopRightRadius: 22,
-    paddingTop: 14,
-    paddingHorizontal: 20,
-    ...shadow,
-  },
-  speed: { width: 70, height: 70, borderRadius: 35, borderWidth: 3, borderColor: '#5ee7f2', alignItems: 'center', justifyContent: 'center' },
-  speedValue: { color: '#fff', fontSize: 24, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  speedUnit: { color: '#9aa6b2', fontSize: 11, marginTop: -2 },
+  streetPill: { position: 'absolute', alignSelf: 'center', backgroundColor: C.night, borderRadius: R.pill, paddingHorizontal: 18, paddingVertical: 8, maxWidth: '70%', ...SHADOW },
+  streetText: { color: '#fff', fontFamily: FONT.semi, fontSize: 18 },
+  topBar: { position: 'absolute', left: 14, right: 14, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 10 },
+  titlePill: { flexShrink: 1, minHeight: 46, backgroundColor: '#fff', borderRadius: R.pill, paddingHorizontal: 20, alignItems: 'center', justifyContent: 'center', ...SHADOW },
+  titleText: { fontFamily: FONT.bold, fontSize: 18, lineHeight: 21, color: C.ink },
+  titleStatus: { flexDirection: 'row', alignItems: 'center', gap: 6 },
+  dot: { width: 8, height: 8, borderRadius: 4 },
+  controls: { position: 'absolute', right: 14, gap: 10, alignItems: 'flex-end' },
+  recentre: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: C.green, borderRadius: R.pill, paddingHorizontal: 16, height: 44, ...SHADOW },
+  recentreText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  alert: { position: 'absolute', left: 14, right: 14, flexDirection: 'row', alignItems: 'center', gap: 10, backgroundColor: C.stop, borderRadius: R.card, padding: 14, ...SHADOW },
+  alertTitle: { color: '#fff', fontFamily: FONT.bold, fontSize: 19 },
+  alertSub: { color: '#ffe9dc', fontSize: 14, marginTop: 1 },
+  alertButton: { backgroundColor: '#fff', paddingHorizontal: 14, minHeight: 44, justifyContent: 'center', borderRadius: 12 },
+  alertButtonQuiet: { backgroundColor: 'rgba(0,0,0,0.22)' },
+  alertButtonText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  toast: { position: 'absolute', alignSelf: 'center', flexDirection: 'row', alignItems: 'center', gap: 8, backgroundColor: C.green, borderRadius: R.pill, paddingHorizontal: 18, paddingVertical: 11, ...SHADOW },
+  toastText: { color: '#fff', fontSize: 15, fontWeight: '700' },
+  rideBar: { position: 'absolute', left: 0, right: 0, bottom: 0, flexDirection: 'row', alignItems: 'center', gap: 16, backgroundColor: C.night, borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingTop: 16, paddingHorizontal: 20, ...SHADOW },
+  speed: { width: 76, height: 76, borderRadius: 38, borderWidth: 4, borderColor: C.yellow, alignItems: 'center', justifyContent: 'center' },
+  speedValue: { color: '#fff', fontFamily: FONT.bold, fontSize: 30, lineHeight: 32, fontVariant: ['tabular-nums'] },
+  rideLabel: { color: '#a9b8b1', fontSize: 12 },
   rideInfo: { flex: 1 },
-  eta: { color: '#3fb950', fontSize: 26, fontWeight: '800', fontVariant: ['tabular-nums'] },
-  rideSub: { color: '#c9d1d9', fontSize: 15, fontWeight: '600' },
-  ridersButton: { alignItems: 'center', backgroundColor: '#21262d', borderRadius: 14, paddingHorizontal: 14, paddingVertical: 8 },
-  ridersCount: { color: '#fff', fontSize: 20, fontWeight: '800' },
-  ridersLabel: { color: '#9aa6b2', fontSize: 11 },
-  sheet: { position: 'absolute', left: 12, right: 12, backgroundColor: '#fff', borderRadius: 16, padding: 14, gap: 10, ...shadow },
-  title: { fontSize: 17, fontWeight: '700' },
-  sub: { fontSize: 14, color: '#555' },
-  code: { fontWeight: '700', color: '#1f2328', letterSpacing: 1 },
-  riders: { gap: 8 },
-  rider: { flexDirection: 'row', alignItems: 'center', gap: 6, backgroundColor: '#f6f8fa', borderRadius: 14, paddingHorizontal: 10, paddingVertical: 5 },
-  dot: { width: 10, height: 10, borderRadius: 5 },
-  dotLarge: { width: 14, height: 14, borderRadius: 7 },
-  riderName: { fontSize: 13, fontWeight: '600' },
-  riderStatus: { fontSize: 12, color: '#666' },
-  live: { color: '#1a7f37', fontWeight: '600' },
-  stoppedText: { color: '#bc4c00', fontWeight: '700' },
-  card: { gap: 12 },
-  cardHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  cardName: { flex: 1, fontSize: 18, fontWeight: '700' },
-  close: { fontSize: 18, color: '#666' },
-  cardStats: { flexDirection: 'row', justifyContent: 'space-between' },
-  stat: { gap: 2 },
-  statLabel: { fontSize: 12, color: '#666' },
-  statValue: { fontSize: 15, fontWeight: '600', fontVariant: ['tabular-nums'] },
-  followButton: { borderWidth: 1.5, borderColor: '#1f6feb', borderRadius: 10, paddingVertical: 10, alignItems: 'center' },
-  followOn: { backgroundColor: '#1f6feb' },
-  followText: { color: '#1f6feb', fontWeight: '600' },
-  followTextOn: { color: '#fff' },
+  eta: { color: '#fff', fontFamily: FONT.bold, fontSize: 30, lineHeight: 34, fontVariant: ['tabular-nums'] },
+  rideSub: { color: '#d3ddd8', fontSize: 16, fontWeight: '600' },
+  ridersButton: { flexDirection: 'row', gap: 6, alignItems: 'center', backgroundColor: C.nightSoft, borderRadius: R.control, paddingHorizontal: 14, minHeight: 50 },
+  ridersCount: { color: '#fff', fontFamily: FONT.bold, fontSize: 22 },
+  sheet: { position: 'absolute', left: 0, right: 0, bottom: 0, backgroundColor: '#fff', borderTopLeftRadius: 24, borderTopRightRadius: 24, paddingHorizontal: 20, ...SHADOW },
 });

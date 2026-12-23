@@ -79,6 +79,27 @@ Check the server: open http://localhost:3000/health. `"mapbox": false` means the
 
 Routes use `mapbox/driving` (right for motorbikes). For bicycles set `ROUTE_PROFILE=mapbox/cycling` in `server/.env`.
 
+Sign-in: `POST /auth/google/start`, `GET /auth/google/callback`, `POST /auth/google/finish` (Google),
+`POST /users` (guest), `GET`/`PATCH`/`DELETE /me`, `DELETE /session` (sign out). `GET /trips` lists your rides.
+`GET /j/<code>` is the web page an invite link opens.
+
+## Sign in with Google
+
+The server does the sign-in ([server/src/google.ts](server/src/google.ts)), so it works in Expo Go. Without the
+settings below the app still works; "Continue with Google" says it isn't set up and people can use it as a guest.
+
+1. On console.cloud.google.com create a project, then set up **Google Auth Platform**: External audience,
+   scopes `openid`, `email`, `profile`. Click **Publish app**, or only the test users you list can sign in.
+2. **Clients → Create client → Web application**, with the redirect URI
+   `https://ride-sync-ixy1.onrender.com/auth/google/callback`
+   (and `http://localhost:3000/auth/google/callback` for a browser on this computer).
+3. Put the client's ID and secret in Render → Environment as `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+
+## Design
+
+Colours, type and shared parts live in `app/src/lib/theme.ts` and `app/src/components/ui.tsx`.
+App icons are drawn by `app/scripts/art/make-icons.sh`.
+
 ## Database
 
 - Look inside: `docker compose exec db psql -U ridesync` (in `server/`), then `select * from trips;`

@@ -33,7 +33,7 @@ async function loadTrip(tripId: string) {
   const { rows } = await pool.query(`SELECT ${TRIP_COLUMNS} FROM trips WHERE id = $1`, [tripId]);
   if (rows.length === 0) throw new ApiError(404, 'Trip not found.');
   const members = await pool.query(
-    `SELECT u.id, u.name, m.joined_at, m.last_seen
+    `SELECT u.id, u.name, u.avatar_url, m.joined_at, m.last_seen
        FROM members m JOIN users u ON u.id = m.user_id
       WHERE m.trip_id = $1
       ORDER BY m.joined_at`,
@@ -41,6 +41,21 @@ async function loadTrip(tripId: string) {
   );
   return { trip: rows[0], members: members.rows };
 }
+
+// GET /trips: the rides this person is on, newest first, for the Home screen.
+// Leaves out the route line, which can be thousands of points.
+trips.get('/', async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT t.id, t.join_code, t.name, t.leader_id, t.source, t.destination, t.distance_m, t.duration_s, t.created_at,
+            (SELECT json_agg(json_build_object('id', u.id, 'name', u.name, 'avatar_url', u.avatar_url) ORDER BY m.joined_at)
+               FROM members m JOIN users u ON u.id = m.user_id WHERE m.trip_id = t.id) AS members
+       FROM trips t JOIN members mine ON mine.trip_id = t.id AND mine.user_id = $1
+      ORDER BY t.created_at DESC
+      LIMIT 50`,
+    [currentUser(req).id],
+  );
+  res.json({ trips: rows });
+});
 
 // POST /trips { name, source, destination }: look up the route, save the trip,
 // and make the creator its leader and first member.

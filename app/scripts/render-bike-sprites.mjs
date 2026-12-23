@@ -49,8 +49,8 @@ function readGlb(file) {
   });
 }
 
-function render(prims, relHeadingDeg) {
-  const W = SIZE * SS;
+function render(prims, relHeadingDeg, size = SIZE) {
+  const W = size * SS;
   const rgba = new Float32Array(W * W * 4);
   const depth = new Float32Array(W * W).fill(Infinity);
   // Turn the bike clockwise (seen from above) by relHeading. Looking along +Z with
@@ -58,7 +58,7 @@ function render(prims, relHeadingDeg) {
   const t = (-relHeadingDeg * Math.PI) / 180;
   const ce = Math.cos(ELEVATION);
   const se = Math.sin(ELEVATION);
-  const s = SCALE * SS;
+  const s = SCALE * SS * (size / SIZE);
   const cx = W / 2;
   const cy = W * 0.62;
   const project = ([x, y, z]) => {
@@ -126,9 +126,9 @@ function render(prims, relHeadingDeg) {
   }
 
   // downsample SS×SS → 1 pixel (premultiplied average), to 8-bit RGBA
-  const out = Buffer.alloc(SIZE * SIZE * 4);
-  for (let y = 0; y < SIZE; y++) {
-    for (let x = 0; x < SIZE; x++) {
+  const out = Buffer.alloc(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
       let r = 0, g = 0, b = 0, a = 0;
       for (let dy = 0; dy < SS; dy++) {
         for (let dx = 0; dx < SS; dx++) {
@@ -140,7 +140,7 @@ function render(prims, relHeadingDeg) {
           a += al;
         }
       }
-      const o = (y * SIZE + x) * 4;
+      const o = (y * size + x) * 4;
       if (a > 0) {
         out[o] = Math.round((r / a) * 255);
         out[o + 1] = Math.round((g / a) * 255);
@@ -199,6 +199,13 @@ for (const key of keys) {
     writeFileSync(join(OUT, `${key}-${String(d).padStart(2, '0')}.png`), file);
     total += file.length;
   }
+}
+
+// Large ones for the Welcome screen: riding away to the upper right.
+const HERO = join(ROOT, 'assets', 'hero');
+mkdirSync(HERO, { recursive: true });
+for (const key of ['me', 'p1', 'p3', 'p6']) {
+  writeFileSync(join(HERO, `${key}.png`), png(render(readGlb(join(MODELS, `bike-${key}.glb`)), 45, 480), 480, 480));
 }
 
 const lines = keys.map(
