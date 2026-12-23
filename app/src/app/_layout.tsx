@@ -1,5 +1,10 @@
 import Ionicons from '@expo/vector-icons/Ionicons';
-import { BarlowSemiCondensed_600SemiBold, BarlowSemiCondensed_700Bold, useFonts } from '@expo-google-fonts/barlow-semi-condensed';
+import {
+  BarlowSemiCondensed_600SemiBold,
+  BarlowSemiCondensed_700Bold,
+  BarlowSemiCondensed_800ExtraBold_Italic,
+  useFonts,
+} from '@expo-google-fonts/barlow-semi-condensed';
 import { router, Stack } from 'expo-router';
 import * as SplashScreen from 'expo-splash-screen';
 import { StatusBar } from 'expo-status-bar';
@@ -22,7 +27,11 @@ export default function RootLayout() {
 
 function Screens() {
   const { user, loading } = useSession();
-  const [fontsLoaded, fontError] = useFonts({ BarlowSemiCondensed_600SemiBold, BarlowSemiCondensed_700Bold });
+  const [fontsLoaded, fontError] = useFonts({
+    BarlowSemiCondensed_600SemiBold,
+    BarlowSemiCondensed_700Bold,
+    BarlowSemiCondensed_800ExtraBold_Italic,
+  });
   const ready = !loading && (fontsLoaded || !!fontError);
 
   // The free server may be asleep: start waking it as soon as the app opens.
